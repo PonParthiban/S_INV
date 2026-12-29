@@ -2,19 +2,26 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { EmptyState, ErrorBanner, LoadingSpinner } from "../components/EmptyState";
+import { ExpiryBadge } from "../components/ExpiryBadge";
 import { HouseholdsIcon, InventoryIcon, PlusIcon } from "../components/Icons";
 import { StockBadge } from "../components/StockBadge";
 import { useHouseholds } from "../context/HouseholdContext";
 import { getApiErrorMessage } from "../lib/api";
-import { CATEGORY_BAR_COLORS, formatQuantity, formatRelativeTime } from "../lib/format";
-import { getInventorySummary } from "../services/inventoryService";
+import {
+  CATEGORY_BAR_COLORS,
+  formatExpiryDate,
+  formatQuantity,
+  formatRelativeTime,
+} from "../lib/format";
+import { getExpirySummary, getInventorySummary } from "../services/inventoryService";
 import { CATEGORIES } from "../types/api";
-import type { InventorySummary } from "../types/api";
+import type { ExpirySummary, InventorySummary } from "../types/api";
 
 export function DashboardPage() {
   const { activeHousehold, isLoading: householdLoading, error: householdError, refreshHouseholds } =
     useHouseholds();
   const [summary, setSummary] = useState<InventorySummary | null>(null);
+  const [expirySummary, setExpirySummary] = useState<ExpirySummary | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -22,13 +29,18 @@ export function DashboardPage() {
     async (signal?: AbortSignal) => {
       if (!activeHousehold) {
         setSummary(null);
+        setExpirySummary(null);
         return;
       }
       setIsLoading(true);
       setError(null);
       try {
-        const data = await getInventorySummary(activeHousehold.id, signal);
-        setSummary(data);
+        const [stockData, expiryData] = await Promise.all([
+          getInventorySummary(activeHousehold.id, signal),
+          getExpirySummary(activeHousehold.id, signal),
+        ]);
+        setSummary(stockData);
+        setExpirySummary(expiryData);
       } catch (err) {
         if (signal?.aborted) return;
         setError(getApiErrorMessage(err, "Unable to load dashboard summary."));
@@ -143,6 +155,100 @@ export function DashboardPage() {
               <p className="mt-1 text-xs text-rose-700/70">Empty right now</p>
             </div>
           </section>
+
+          {/* Expiry Overview */}
+          {expirySummary && (
+            <section
+              aria-label="Expiry overview"
+              className="rounded-2xl border border-stone-200/80 bg-white p-5 shadow-sm"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-semibold text-stone-900">Expiry overview</h2>
+                  <p className="text-xs text-stone-500">
+                    {expirySummary.total_with_expiry} tracked · {expirySummary.no_expiry_count} without expiry · as of {formatExpiryDate(expirySummary.as_of_date)} ({expirySummary.timezone})
+                  </p>
+                </div>
+                <Link
+                  to="/inventory?sort_by=expiry_date&sort_order=asc"
+                  className="text-xs font-semibold text-emerald-700 hover:text-emerald-800"
+                >
+                  View by expiry
+                </Link>
+              </div>
+
+              <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <Link
+                  to="/inventory?expiry_status=EXPIRED"
+                  className="rounded-xl border border-rose-200/80 bg-rose-50/60 p-3.5 transition hover:border-rose-300"
+                >
+                  <p className="text-xs font-medium text-rose-800">Expired</p>
+                  <p className="mt-1 text-2xl font-bold tabular-nums text-rose-700">
+                    {expirySummary.expired_count}
+                  </p>
+                </Link>
+                <Link
+                  to="/inventory?expiry_status=EXPIRING_TODAY"
+                  className="rounded-xl border border-orange-200/80 bg-orange-50/60 p-3.5 transition hover:border-orange-300"
+                >
+                  <p className="text-xs font-medium text-orange-800">Today</p>
+                  <p className="mt-1 text-2xl font-bold tabular-nums text-orange-700">
+                    {expirySummary.expiring_today_count}
+                  </p>
+                </Link>
+                <Link
+                  to="/inventory?expiry_status=EXPIRING_SOON"
+                  className="rounded-xl border border-amber-200/80 bg-amber-50/60 p-3.5 transition hover:border-amber-300"
+                >
+                  <p className="text-xs font-medium text-amber-800">Within 7 days</p>
+                  <p className="mt-1 text-2xl font-bold tabular-nums text-amber-700">
+                    {expirySummary.expiring_within_7_days_count}
+                  </p>
+                </Link>
+                <div className="rounded-xl border border-stone-200/80 bg-stone-50 p-3.5">
+                  <p className="text-xs font-medium text-stone-600">Within 30 days</p>
+                  <p className="mt-1 text-2xl font-bold tabular-nums text-stone-900">
+                    {expirySummary.expiring_within_30_days_count}
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-5 border-t border-stone-100 pt-4">
+                <h3 className="text-xs font-semibold tracking-wider text-stone-400 uppercase">
+                  Upcoming expiry
+                </h3>
+                {expirySummary.upcoming_items.length === 0 ? (
+                  <p className="mt-3 text-sm text-stone-500">
+                    No upcoming expiry dates tracked yet. Add expiry dates in Inventory to monitor freshness.
+                  </p>
+                ) : (
+                  <ul className="mt-3 divide-y divide-stone-100">
+                    {expirySummary.upcoming_items.map((item) => (
+                      <li
+                        key={item.id}
+                        className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-semibold text-stone-900">
+                            {item.name}
+                          </p>
+                          <p className="text-xs text-stone-500">
+                            {item.category} · {formatQuantity(item.quantity)} {item.unit}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 flex-col items-end gap-1">
+                          <span className="text-xs font-semibold text-stone-700">
+                            {formatExpiryDate(item.expiry_date)}
+                          </span>
+                          <ExpiryBadge status={item.expiry_status} />
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </section>
+          )}
 
           <div className="grid gap-5 lg:grid-cols-5">
             {/* Category Breakdown */}

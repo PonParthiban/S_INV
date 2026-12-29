@@ -1,29 +1,52 @@
-import { BrowserRouter, Route, Routes } from "react-router-dom";
+import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 
-function HomePage() {
-  return (
-    <main className="mx-auto flex min-h-dvh w-full max-w-md flex-col justify-center px-6 py-12">
-      <div className="rounded-2xl border border-stone-200 bg-white p-6 shadow-sm">
-        <p className="text-xs font-semibold tracking-wider text-emerald-700 uppercase">
-          Phase 1 Setup
-        </p>
-        <h1 className="mt-2 text-2xl font-bold tracking-tight text-stone-900">
-          Smart Pantry
-        </h1>
-        <p className="mt-2 text-sm text-stone-600">
-          Shared household grocery inventory. Project scaffolding is ready.
-        </p>
-      </div>
-    </main>
-  );
-}
+import { AppShell } from "./components/AppShell";
+import { ProtectedRoute } from "./components/ProtectedRoute";
+import { AuthProvider } from "./context/AuthContext";
+import { HouseholdProvider } from "./context/HouseholdContext";
+import { NotificationProvider } from "./context/NotificationContext";
+import { ToastProvider } from "./context/ToastContext";
+import { ConsumptionPage } from "./pages/ConsumptionPage";
+import { DashboardPage } from "./pages/DashboardPage";
+import { DocumentScannerPage } from "./pages/DocumentScannerPage";
+import { HouseholdsPage } from "./pages/HouseholdsPage";
+import { InventoryPage } from "./pages/InventoryPage";
+import { LoginPage } from "./pages/LoginPage";
+import { NotificationsPage } from "./pages/NotificationsPage";
+import { RegisterPage } from "./pages/RegisterPage";
+import { SettingsPage } from "./pages/SettingsPage";
+import { ShoppingListPage } from "./pages/ShoppingListPage";
 
 export default function App() {
   return (
-    <BrowserRouter>
-      <Routes>
-        <Route path="/" element={<HomePage />} />
-      </Routes>
-    </BrowserRouter>
+    <ToastProvider>
+      <AuthProvider>
+        <HouseholdProvider>
+          <NotificationProvider>
+            <BrowserRouter>
+              <Routes>
+                <Route path="/login" element={<LoginPage />} />
+                <Route path="/register" element={<RegisterPage />} />
+
+                <Route element={<ProtectedRoute />}>
+                  <Route element={<AppShell />}>
+                    <Route path="/" element={<DashboardPage />} />
+                    <Route path="/inventory" element={<InventoryPage />} />
+                    <Route path="/consumption" element={<ConsumptionPage />} />
+                    <Route path="/shopping-list" element={<ShoppingListPage />} />
+                    <Route path="/document-scanner" element={<DocumentScannerPage />} />
+                    <Route path="/households" element={<HouseholdsPage />} />
+                    <Route path="/notifications" element={<NotificationsPage />} />
+                    <Route path="/settings" element={<SettingsPage />} />
+                  </Route>
+                </Route>
+
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </BrowserRouter>
+          </NotificationProvider>
+        </HouseholdProvider>
+      </AuthProvider>
+    </ToastProvider>
   );
 }

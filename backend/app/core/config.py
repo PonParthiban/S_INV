@@ -21,6 +21,14 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 60
     cors_origins: str = "http://localhost:5173"
 
+    # Document scanner settings
+    document_storage_dir: str = "uploads"
+    document_max_file_size_mb: int = 10
+    document_max_pdf_pages: int = 5
+    tesseract_cmd: str = ""
+    ai_extraction_provider: str = ""
+    ai_extraction_api_key: str = ""
+
     @property
     def cors_origins_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]

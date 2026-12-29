@@ -1,3 +1,4 @@
+from datetime import date, timedelta
 from decimal import Decimal
 import math
 import uuid
@@ -13,6 +14,8 @@ from app.models.enums import ItemCategory, ItemUnit
 from app.models.inventory_item import InventoryItem
 from app.models.user import User
 from app.schemas.inventory import (
+    ExpiryStatus,
+    ExpirySummaryResponse,
     InventoryItemCreateRequest,
     InventoryItemResponse,
     InventoryItemUpdateRequest,
@@ -21,7 +24,9 @@ from app.schemas.inventory import (
     InventorySummaryResponse,
     QuantityUpdateRequest,
     SortOrder,
+    compute_expiry_status,
     compute_stock_status,
+    get_server_today,
 )
 
 router = APIRouter(
@@ -34,6 +39,7 @@ _SORT_COLUMNS = {
     InventorySortBy.QUANTITY: InventoryItem.quantity,
     InventorySortBy.CREATED_AT: InventoryItem.created_at,
     InventorySortBy.UPDATED_AT: InventoryItem.updated_at,
+    InventorySortBy.EXPIRY_DATE: InventoryItem.expiry_date,
 }
 
 
@@ -41,7 +47,8 @@ def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def _to_item_response(item: InventoryItem) -> InventoryItemResponse:
+def _to_item_response(item: InventoryItem, today: date | None = None) -> InventoryItemResponse:
+    current = today if today is not None else get_server_today()
     return InventoryItemResponse(
         id=item.id,
         household_id=item.household_id,
@@ -51,6 +58,8 @@ def _to_item_response(item: InventoryItem) -> InventoryItemResponse:
         unit=ItemUnit(item.unit),
         minimum_stock=item.minimum_stock,
         stock_status=compute_stock_status(item.quantity, item.minimum_stock),
+        expiry_date=item.expiry_date,
+        expiry_status=compute_expiry_status(item.expiry_date, current),
         created_at=item.created_at,
         updated_at=item.updated_at,
     )
@@ -91,6 +100,7 @@ def create_inventory_item(
         quantity=payload.quantity,
         unit=payload.unit.value,
         minimum_stock=payload.minimum_stock,
+        expiry_date=payload.expiry_date,
     )
     db.add(item)
     try:
@@ -114,6 +124,7 @@ def list_inventory_items(
     search: str | None = Query(default=None, max_length=150),
     category: ItemCategory | None = Query(default=None),
     low_stock: bool | None = Query(default=None),
+    expiry_status: ExpiryStatus | None = Query(default=None),
     sort_by: InventorySortBy = Query(default=InventorySortBy.UPDATED_AT),
     sort_order: SortOrder = Query(default=SortOrder.DESC),
     page: int = Query(default=1, ge=1),
@@ -134,29 +145,51 @@ def list_inventory_items(
     if category is not None:
         filters.append(InventoryItem.category == category.value)
 
+    today = get_server_today()
+
     if low_stock is True:
         filters.append(InventoryItem.quantity <= InventoryItem.minimum_stock)
     elif low_stock is False:
         filters.append(InventoryItem.quantity > InventoryItem.minimum_stock)
+
+    if expiry_status is not None:
+        soon_cutoff = today + timedelta(days=7)
+        if expiry_status == ExpiryStatus.EXPIRED:
+            filters.append(InventoryItem.expiry_date.is_not(None))
+            filters.append(InventoryItem.expiry_date < today)
+        elif expiry_status == ExpiryStatus.EXPIRING_TODAY:
+            filters.append(InventoryItem.expiry_date == today)
+        elif expiry_status == ExpiryStatus.EXPIRING_SOON:
+            filters.append(InventoryItem.expiry_date > today)
+            filters.append(InventoryItem.expiry_date <= soon_cutoff)
+        elif expiry_status == ExpiryStatus.SAFE:
+            filters.append(InventoryItem.expiry_date > soon_cutoff)
+        elif expiry_status == ExpiryStatus.NO_EXPIRY:
+            filters.append(InventoryItem.expiry_date.is_(None))
 
     total = db.scalar(select(func.count()).select_from(InventoryItem).where(*filters)) or 0
     total_pages = math.ceil(total / page_size) if total > 0 else 0
 
     sort_col = _SORT_COLUMNS[sort_by]
     primary_order = sort_col.asc() if sort_order == SortOrder.ASC else sort_col.desc()
+    order_clauses = [primary_order, InventoryItem.id.asc()]
+    if sort_by == InventorySortBy.EXPIRY_DATE:
+        # Place NULL expiry dates last regardless of sort direction (portable on PostgreSQL & SQLite).
+        nulls_last = case((InventoryItem.expiry_date.is_(None), 1), else_=0).asc()
+        order_clauses.insert(0, nulls_last)
     offset = (page - 1) * page_size
 
     stmt = (
         select(InventoryItem)
         .where(*filters)
-        .order_by(primary_order, InventoryItem.id.asc())
+        .order_by(*order_clauses)
         .offset(offset)
         .limit(page_size)
     )
     items = db.scalars(stmt).all()
 
     return InventoryListResponse(
-        items=[_to_item_response(item) for item in items],
+        items=[_to_item_response(item, today) for item in items],
         total=total,
         page=page,
         page_size=page_size,
@@ -237,6 +270,114 @@ def get_inventory_summary(
     )
 
 
+# Registered before /{item_id} so "expiry-summary" is never matched as a UUID path param.
+@router.get("/expiry-summary", response_model=ExpirySummaryResponse)
+def get_expiry_summary(
+    household_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ExpirySummaryResponse:
+    require_household_membership(household_id, db, current_user)
+
+    today = get_server_today()
+    day_3 = today + timedelta(days=3)
+    day_7 = today + timedelta(days=7)
+    day_30 = today + timedelta(days=30)
+
+    row = db.execute(
+        select(
+            func.coalesce(
+                func.sum(case((InventoryItem.expiry_date.is_not(None), 1), else_=0)),
+                0,
+            ).label("total_with_expiry"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            InventoryItem.expiry_date.is_not(None)
+                            & (InventoryItem.expiry_date < today),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("expired_count"),
+            func.coalesce(
+                func.sum(case((InventoryItem.expiry_date == today, 1), else_=0)),
+                0,
+            ).label("expiring_today_count"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (InventoryItem.expiry_date >= today)
+                            & (InventoryItem.expiry_date <= day_3),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("expiring_within_3_days_count"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (InventoryItem.expiry_date >= today)
+                            & (InventoryItem.expiry_date <= day_7),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("expiring_within_7_days_count"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (InventoryItem.expiry_date >= today)
+                            & (InventoryItem.expiry_date <= day_30),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ).label("expiring_within_30_days_count"),
+            func.coalesce(
+                func.sum(case((InventoryItem.expiry_date.is_(None), 1), else_=0)),
+                0,
+            ).label("no_expiry_count"),
+        ).where(InventoryItem.household_id == household_id)
+    ).one()
+
+    upcoming = db.scalars(
+        select(InventoryItem)
+        .where(
+            InventoryItem.household_id == household_id,
+            InventoryItem.expiry_date.is_not(None),
+            InventoryItem.expiry_date >= today,
+        )
+        .order_by(InventoryItem.expiry_date.asc(), InventoryItem.id.asc())
+        .limit(5)
+    ).all()
+
+    return ExpirySummaryResponse(
+        as_of_date=today,
+        timezone="UTC",
+        total_with_expiry=int(row.total_with_expiry),
+        expired_count=int(row.expired_count),
+        expiring_today_count=int(row.expiring_today_count),
+        expiring_within_3_days_count=int(row.expiring_within_3_days_count),
+        expiring_within_7_days_count=int(row.expiring_within_7_days_count),
+        expiring_within_30_days_count=int(row.expiring_within_30_days_count),
+        no_expiry_count=int(row.no_expiry_count),
+        upcoming_items=[_to_item_response(item, today) for item in upcoming],
+    )
+
+
 @router.get("/{item_id}", response_model=InventoryItemResponse)
 def get_inventory_item(
     household_id: uuid.UUID,
@@ -263,12 +404,12 @@ def update_inventory_item(
     fields_set = payload.model_fields_set
     for field_name in fields_set:
         value = getattr(payload, field_name)
-        if value is None:
+        if value is None and field_name != "expiry_date":
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"{field_name} cannot be null",
             )
-        if field_name in ("category", "unit"):
+        if value is not None and field_name in ("category", "unit"):
             setattr(item, field_name, value.value)
         else:
             setattr(item, field_name, value)

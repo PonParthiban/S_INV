@@ -32,6 +32,7 @@ export function InventoryItemModal({
   const [quantity, setQuantity] = useState("1");
   const [unit, setUnit] = useState<ItemUnit>("pcs");
   const [minimumStock, setMinimumStock] = useState("0");
+  const [expiryDate, setExpiryDate] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
 
@@ -43,12 +44,14 @@ export function InventoryItemModal({
       setQuantity(formatQuantity(item.quantity));
       setUnit(item.unit);
       setMinimumStock(formatQuantity(item.minimum_stock));
+      setExpiryDate(item.expiry_date ?? "");
     } else {
       setName("");
       setCategory("Grains");
       setQuantity("1");
       setUnit("pcs");
       setMinimumStock("0");
+      setExpiryDate("");
     }
     setError(null);
   }, [open, item]);
@@ -78,6 +81,7 @@ export function InventoryItemModal({
         quantity: quantity.trim(),
         unit,
         minimum_stock: minimumStock.trim(),
+        expiry_date: expiryDate.trim() ? expiryDate.trim() : null,
       });
       onClose();
     } catch (err) {
@@ -192,6 +196,30 @@ export function InventoryItemModal({
               className="h-11 w-full rounded-xl border border-stone-200 bg-white px-3.5 text-sm text-stone-900 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 focus:outline-none"
             />
           </div>
+        </div>
+
+        <div>
+          <div className="mb-1.5 flex items-center justify-between">
+            <label htmlFor="item-expiry-date" className="text-sm font-medium text-stone-700">
+              Expiry date <span className="font-normal text-stone-400">(optional)</span>
+            </label>
+            {expiryDate && (
+              <button
+                type="button"
+                onClick={() => setExpiryDate("")}
+                className="text-xs font-medium text-stone-500 hover:text-stone-800"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          <input
+            id="item-expiry-date"
+            type="date"
+            value={expiryDate}
+            onChange={(event) => setExpiryDate(event.target.value)}
+            className="h-11 w-full rounded-xl border border-stone-200 bg-white px-3.5 text-sm text-stone-900 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 focus:outline-none"
+          />
         </div>
 
         <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">

@@ -2,7 +2,16 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.routes import auth, households, inventory, users
+from app.api.routes import (
+    auth,
+    consumption,
+    document_imports,
+    households,
+    inventory,
+    notifications,
+    shopping_list,
+    users,
+)
 from app.core.config import get_settings
 from app.db.session import check_database_health
 
@@ -41,6 +50,10 @@ def create_app() -> FastAPI:
     app.include_router(households.router, prefix="/households")
     app.include_router(households.router, prefix="/api/v1/households")
     app.include_router(inventory.router)
+    app.include_router(shopping_list.router)
+    app.include_router(consumption.router)
+    app.include_router(notifications.router)
+    app.include_router(document_imports.router)
 
     return app
 

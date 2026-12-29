@@ -3,6 +3,7 @@ import { Link, useSearchParams } from "react-router-dom";
 
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { EmptyState, ErrorBanner, LoadingSpinner } from "../components/EmptyState";
+import { ExpiryBadge } from "../components/ExpiryBadge";
 import {
   EditIcon,
   HouseholdsIcon,
@@ -10,14 +11,16 @@ import {
   MinusIcon,
   PlusIcon,
   SearchIcon,
+  ShoppingCartIcon,
   TrashIcon,
 } from "../components/Icons";
 import { InventoryItemModal } from "../components/InventoryItemModal";
+import { ShoppingListItemModal } from "../components/ShoppingListItemModal";
 import { StockBadge } from "../components/StockBadge";
 import { useHouseholds } from "../context/HouseholdContext";
 import { useToast } from "../context/ToastContext";
 import { getApiErrorMessage } from "../lib/api";
-import { formatQuantity, formatRelativeTime } from "../lib/format";
+import { formatExpiryDate, formatQuantity, formatRelativeTime } from "../lib/format";
 import {
   adjustInventoryQuantity,
   createInventoryItem,
@@ -25,13 +28,16 @@ import {
   listInventory,
   updateInventoryItem,
 } from "../services/inventoryService";
-import { CATEGORIES } from "../types/api";
+import { createShoppingListItem } from "../services/shoppingListService";
+import { CATEGORIES, EXPIRY_STATUSES } from "../types/api";
 import type {
+  ExpiryStatus,
   InventoryItem,
   InventoryItemPayload,
   InventoryListResponse,
   InventorySortBy,
   ItemCategory,
+  ShoppingListItemPayload,
   SortOrder,
 } from "../types/api";
 
@@ -40,6 +46,30 @@ type StockFilter = "all" | "low" | "in_stock";
 function parseInitialCategory(value: string | null): ItemCategory | "" {
   if (!value) return "";
   return (CATEGORIES as readonly string[]).includes(value) ? (value as ItemCategory) : "";
+}
+
+function parseInitialExpiryStatus(value: string | null): ExpiryStatus | "" {
+  if (!value) return "";
+  return (EXPIRY_STATUSES as readonly string[]).includes(value) ? (value as ExpiryStatus) : "";
+}
+
+const VALID_SORT_BY: readonly InventorySortBy[] = [
+  "name",
+  "quantity",
+  "created_at",
+  "updated_at",
+  "expiry_date",
+];
+
+function parseInitialSortBy(value: string | null): InventorySortBy {
+  if (value && (VALID_SORT_BY as readonly string[]).includes(value)) {
+    return value as InventorySortBy;
+  }
+  return "updated_at";
+}
+
+function parseInitialSortOrder(value: string | null): SortOrder {
+  return value === "asc" || value === "desc" ? value : "desc";
 }
 
 export function InventoryPage() {
@@ -52,9 +82,21 @@ export function InventoryPage() {
   const [category, setCategory] = useState<ItemCategory | "">(() =>
     parseInitialCategory(searchParams.get("category")),
   );
-  const [stockFilter, setStockFilter] = useState<StockFilter>("all");
-  const [sortBy, setSortBy] = useState<InventorySortBy>("updated_at");
-  const [sortOrder, setSortOrder] = useState<SortOrder>("desc");
+  const [stockFilter, setStockFilter] = useState<StockFilter>(() => {
+    const param = searchParams.get("low_stock");
+    if (param === "true") return "low";
+    if (param === "false") return "in_stock";
+    return "all";
+  });
+  const [expiryFilter, setExpiryFilter] = useState<ExpiryStatus | "">(() =>
+    parseInitialExpiryStatus(searchParams.get("expiry_status")),
+  );
+  const [sortBy, setSortBy] = useState<InventorySortBy>(() =>
+    parseInitialSortBy(searchParams.get("sort_by")),
+  );
+  const [sortOrder, setSortOrder] = useState<SortOrder>(() =>
+    parseInitialSortOrder(searchParams.get("sort_order")),
+  );
   const [page, setPage] = useState(1);
   const pageSize = 12;
 
@@ -67,6 +109,7 @@ export function InventoryPage() {
   const [editingItem, setEditingItem] = useState<InventoryItem | null>(null);
   const [deletingItem, setDeletingItem] = useState<InventoryItem | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [shoppingDraft, setShoppingDraft] = useState<Partial<ShoppingListItemPayload> | null>(null);
 
   // Debounce search input to avoid unnecessary API calls while typing.
   useEffect(() => {
@@ -97,6 +140,7 @@ export function InventoryPage() {
             search: debouncedSearch,
             category,
             low_stock: stockFilter === "all" ? null : stockFilter === "low",
+            expiry_status: expiryFilter,
             sort_by: sortBy,
             sort_order: sortOrder,
             page,
@@ -112,7 +156,7 @@ export function InventoryPage() {
         if (!signal?.aborted) setIsLoading(false);
       }
     },
-    [activeHousehold, debouncedSearch, category, stockFilter, sortBy, sortOrder, page],
+    [activeHousehold, debouncedSearch, category, stockFilter, expiryFilter, sortBy, sortOrder, page],
   );
 
   useEffect(() => {
@@ -171,11 +215,33 @@ export function InventoryPage() {
     }
   };
 
+  const openAddToShoppingList = (item: InventoryItem) => {
+    const deficit = Number(item.minimum_stock) - Number(item.quantity);
+    const suggestedQty = deficit > 0 ? deficit : 1;
+    setShoppingDraft({
+      name: item.name,
+      category: item.category,
+      quantity: formatQuantity(suggestedQty),
+      unit: item.unit,
+      notes:
+        item.stock_status === "OUT_OF_STOCK"
+          ? "Restock: out of stock"
+          : "Restock: low stock",
+    });
+  };
+
+  const handleAddToShoppingList = async (payload: ShoppingListItemPayload) => {
+    if (!activeHousehold) return;
+    await createShoppingListItem(activeHousehold.id, payload);
+    toast.success(`Added ${payload.name} to shopping list.`);
+  };
+
   const clearFilters = () => {
     setSearchInput("");
     setDebouncedSearch("");
     setCategory("");
     setStockFilter("all");
+    setExpiryFilter("");
     setSortBy("updated_at");
     setSortOrder("desc");
     setPage(1);
@@ -208,7 +274,7 @@ export function InventoryPage() {
     );
   }
 
-  const hasFilters = Boolean(debouncedSearch || category || stockFilter !== "all");
+  const hasFilters = Boolean(debouncedSearch || category || stockFilter !== "all" || expiryFilter);
   const items = data?.items ?? [];
 
   return (
@@ -250,7 +316,7 @@ export function InventoryPage() {
           />
         </div>
 
-        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
           <select
             aria-label="Filter by category"
             value={category}
@@ -283,6 +349,23 @@ export function InventoryPage() {
           </select>
 
           <select
+            aria-label="Filter by expiry status"
+            value={expiryFilter}
+            onChange={(event) => {
+              setExpiryFilter(event.target.value as ExpiryStatus | "");
+              setPage(1);
+            }}
+            className="h-10 rounded-xl border border-stone-200 bg-white px-3 text-xs font-medium text-stone-700 focus:border-emerald-600 focus:outline-none sm:text-sm"
+          >
+            <option value="">All expiry</option>
+            <option value="EXPIRED">Expired</option>
+            <option value="EXPIRING_TODAY">Expires today</option>
+            <option value="EXPIRING_SOON">Expiring soon (7d)</option>
+            <option value="SAFE">Fresh (&gt;7d)</option>
+            <option value="NO_EXPIRY">No expiry</option>
+          </select>
+
+          <select
             aria-label="Sort items by"
             value={sortBy}
             onChange={(event) => {
@@ -292,6 +375,7 @@ export function InventoryPage() {
             className="h-10 rounded-xl border border-stone-200 bg-white px-3 text-xs font-medium text-stone-700 focus:border-emerald-600 focus:outline-none sm:text-sm"
           >
             <option value="updated_at">Sort: Updated</option>
+            <option value="expiry_date">Sort: Expiry date</option>
             <option value="name">Sort: Name</option>
             <option value="quantity">Sort: Quantity</option>
             <option value="created_at">Sort: Created</option>
@@ -304,7 +388,7 @@ export function InventoryPage() {
               setSortOrder(event.target.value as SortOrder);
               setPage(1);
             }}
-            className="h-10 rounded-xl border border-stone-200 bg-white px-3 text-xs font-medium text-stone-700 focus:border-emerald-600 focus:outline-none sm:text-sm"
+            className="col-span-2 h-10 rounded-xl border border-stone-200 bg-white px-3 text-xs font-medium text-stone-700 focus:border-emerald-600 focus:outline-none sm:col-span-1 sm:text-sm"
           >
             <option value="desc">Descending</option>
             <option value="asc">Ascending</option>
@@ -385,6 +469,14 @@ export function InventoryPage() {
                       </div>
                       <StockBadge status={item.stock_status} />
                     </div>
+                    {item.expiry_date && (
+                      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                        <ExpiryBadge status={item.expiry_status} />
+                        <span className="text-xs text-stone-500">
+                          {formatExpiryDate(item.expiry_date)}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   <div className="mt-4 flex items-center justify-between gap-2 border-t border-stone-100 pt-3">
@@ -415,6 +507,17 @@ export function InventoryPage() {
                     </div>
 
                     <div className="flex items-center gap-1">
+                      {item.stock_status !== "IN_STOCK" && (
+                        <button
+                          type="button"
+                          aria-label={`Add ${item.name} to shopping list`}
+                          title="Add to shopping list"
+                          onClick={() => openAddToShoppingList(item)}
+                          className="flex h-9 w-9 items-center justify-center rounded-lg text-amber-700 transition hover:bg-amber-50 hover:text-amber-800"
+                        >
+                          <ShoppingCartIcon className="h-4 w-4" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         aria-label={`Edit ${item.name}`}
@@ -496,6 +599,15 @@ export function InventoryPage() {
         isBusy={isDeleting}
         onCancel={() => setDeletingItem(null)}
         onConfirm={() => void handleDeleteConfirm()}
+      />
+
+      <ShoppingListItemModal
+        open={Boolean(shoppingDraft)}
+        title="Add to shopping list"
+        description="Review the suggested quantity and unit before adding this restock item."
+        initialValues={shoppingDraft}
+        onClose={() => setShoppingDraft(null)}
+        onSubmit={handleAddToShoppingList}
       />
     </div>
   );

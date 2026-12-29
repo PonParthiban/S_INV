@@ -1,5 +1,6 @@
 import { api } from "../lib/api";
 import type {
+  ExpirySummary,
   InventoryItem,
   InventoryItemPayload,
   InventoryListResponse,
@@ -16,6 +17,7 @@ export async function listInventory(
   if (params.search && params.search.trim()) query.search = params.search.trim();
   if (params.category) query.category = params.category;
   if (params.low_stock === true || params.low_stock === false) query.low_stock = params.low_stock;
+  if (params.expiry_status) query.expiry_status = params.expiry_status;
   if (params.sort_by) query.sort_by = params.sort_by;
   if (params.sort_order) query.sort_order = params.sort_order;
   if (params.page) query.page = params.page;
@@ -34,6 +36,17 @@ export async function getInventorySummary(
 ): Promise<InventorySummary> {
   const { data } = await api.get<InventorySummary>(
     `/api/v1/households/${householdId}/inventory/summary`,
+    { signal },
+  );
+  return data;
+}
+
+export async function getExpirySummary(
+  householdId: string,
+  signal?: AbortSignal,
+): Promise<ExpirySummary> {
+  const { data } = await api.get<ExpirySummary>(
+    `/api/v1/households/${householdId}/inventory/expiry-summary`,
     { signal },
   );
   return data;

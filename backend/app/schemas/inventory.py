@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 import uuid
@@ -14,16 +14,30 @@ class StockStatus(str, Enum):
     IN_STOCK = "IN_STOCK"
 
 
+class ExpiryStatus(str, Enum):
+    EXPIRED = "EXPIRED"
+    EXPIRING_TODAY = "EXPIRING_TODAY"
+    EXPIRING_SOON = "EXPIRING_SOON"
+    SAFE = "SAFE"
+    NO_EXPIRY = "NO_EXPIRY"
+
+
 class InventorySortBy(str, Enum):
     NAME = "name"
     QUANTITY = "quantity"
     CREATED_AT = "created_at"
     UPDATED_AT = "updated_at"
+    EXPIRY_DATE = "expiry_date"
 
 
 class SortOrder(str, Enum):
     ASC = "asc"
     DESC = "desc"
+
+
+def get_server_today() -> date:
+    """Return the current calendar date in UTC for consistent expiry checks."""
+    return datetime.now(timezone.utc).date()
 
 
 def compute_stock_status(quantity: Decimal, minimum_stock: Decimal) -> StockStatus:
@@ -34,9 +48,28 @@ def compute_stock_status(quantity: Decimal, minimum_stock: Decimal) -> StockStat
     return StockStatus.IN_STOCK
 
 
+def compute_expiry_status(expiry_date: date | None, today: date | None = None) -> ExpiryStatus:
+    if expiry_date is None:
+        return ExpiryStatus.NO_EXPIRY
+    current = today if today is not None else get_server_today()
+    if expiry_date < current:
+        return ExpiryStatus.EXPIRED
+    if expiry_date == current:
+        return ExpiryStatus.EXPIRING_TODAY
+    if expiry_date <= current + timedelta(days=7):
+        return ExpiryStatus.EXPIRING_SOON
+    return ExpiryStatus.SAFE
+
+
 def _strip_string(value: object) -> object:
     if isinstance(value, str):
         return value.strip()
+    return value
+
+
+def _empty_string_to_none(value: object) -> object:
+    if isinstance(value, str) and value.strip() == "":
+        return None
     return value
 
 
@@ -52,8 +85,10 @@ class InventoryItemCreateRequest(BaseModel):
         decimal_places=3,
         allow_inf_nan=False,
     )
+    expiry_date: date | None = None
 
     _strip_name = field_validator("name", mode="before")(_strip_string)
+    _normalize_expiry = field_validator("expiry_date", mode="before")(_empty_string_to_none)
 
 
 class InventoryItemUpdateRequest(BaseModel):
@@ -74,8 +109,10 @@ class InventoryItemUpdateRequest(BaseModel):
         decimal_places=3,
         allow_inf_nan=False,
     )
+    expiry_date: date | None = None
 
     _strip_name = field_validator("name", mode="before")(_strip_string)
+    _normalize_expiry = field_validator("expiry_date", mode="before")(_empty_string_to_none)
 
 
 class QuantityUpdateRequest(BaseModel):
@@ -91,6 +128,8 @@ class InventoryItemResponse(BaseModel):
     unit: ItemUnit
     minimum_stock: Decimal
     stock_status: StockStatus
+    expiry_date: date | None
+    expiry_status: ExpiryStatus
     created_at: datetime
     updated_at: datetime
 
@@ -111,3 +150,16 @@ class InventorySummaryResponse(BaseModel):
     category_counts: dict[str, int]
     quantity_by_unit: dict[str, Decimal]
     recently_updated: list[InventoryItemResponse]
+
+
+class ExpirySummaryResponse(BaseModel):
+    as_of_date: date
+    timezone: str = "UTC"
+    total_with_expiry: int
+    expired_count: int
+    expiring_today_count: int
+    expiring_within_3_days_count: int
+    expiring_within_7_days_count: int
+    expiring_within_30_days_count: int
+    no_expiry_count: int
+    upcoming_items: list[InventoryItemResponse]

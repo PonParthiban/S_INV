@@ -1,8 +1,9 @@
+from datetime import date
 from decimal import Decimal
 import uuid
 from typing import TYPE_CHECKING
 
-from sqlalchemy import CheckConstraint, ForeignKey, Index, Numeric, String, Uuid
+from sqlalchemy import CheckConstraint, Date, ForeignKey, Index, Numeric, String, Uuid
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -26,6 +27,7 @@ class InventoryItem(TimestampMixin, Base):
         Index("ix_inventory_items_household_category", "household_id", "category"),
         Index("ix_inventory_items_household_updated_at", "household_id", "updated_at"),
         Index("ix_inventory_items_household_name", "household_id", "name"),
+        Index("ix_inventory_items_household_expiry_date", "household_id", "expiry_date"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
@@ -50,5 +52,6 @@ class InventoryItem(TimestampMixin, Base):
         default=Decimal("0"),
         server_default="0",
     )
+    expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True)
 
     household: Mapped["Household"] = relationship(back_populates="inventory_items")

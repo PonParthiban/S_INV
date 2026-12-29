@@ -9,7 +9,11 @@ from app.db.base import Base, TimestampMixin
 from app.models.enums import ALLOWED_ROLES, HouseholdRole
 
 if TYPE_CHECKING:
+    from app.models.consumption_record import ConsumptionRecord
+    from app.models.document_import import DocumentImport
     from app.models.inventory_item import InventoryItem
+    from app.models.notification import Notification
+    from app.models.shopping_list_item import ShoppingListItem
     from app.models.user import User
 
 _ROLE_VALUES_SQL = ", ".join(f"'{role}'" for role in ALLOWED_ROLES)
@@ -29,6 +33,22 @@ class Household(TimestampMixin, Base):
         cascade="all, delete-orphan",
     )
     inventory_items: Mapped[list["InventoryItem"]] = relationship(
+        back_populates="household",
+        cascade="all, delete-orphan",
+    )
+    shopping_list_items: Mapped[list["ShoppingListItem"]] = relationship(
+        back_populates="household",
+        cascade="all, delete-orphan",
+    )
+    consumption_records: Mapped[list["ConsumptionRecord"]] = relationship(
+        back_populates="household",
+        cascade="all, delete-orphan",
+    )
+    notifications: Mapped[list["Notification"]] = relationship(
+        back_populates="household",
+        cascade="all, delete-orphan",
+    )
+    document_imports: Mapped[list["DocumentImport"]] = relationship(
         back_populates="household",
         cascade="all, delete-orphan",
     )

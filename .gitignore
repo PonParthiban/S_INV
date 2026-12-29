@@ -28,7 +28,12 @@ frontend/.vite/
 .DS_Store
 Thumbs.db
 
-# Coverage / logs
+# Coverage / logs / local DB files
 htmlcov/
 .coverage
 *.log
+*.db
+*.sqlite
+*.sqlite3
+backend/uploads/
+uploads/
