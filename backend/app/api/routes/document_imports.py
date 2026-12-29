@@ -23,6 +23,7 @@ from app.schemas.document_import import (
     DocumentImportListResponse,
     DocumentImportResponse,
     ExtractedDocumentData,
+    ImportDestination,
     ReceiptConfirmAction,
 )
 from app.services.document_extraction import classify_document, extract_structured_data
@@ -360,19 +361,16 @@ def confirm_document_import(
             detail="Only successfully processed documents can be confirmed.",
         )
 
-    doc_type = DocumentType(doc.document_type)
-    if doc_type == DocumentType.UNKNOWN:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Classify the document as RECEIPT or HANDWRITTEN_LIST before confirming.",
-        )
-
+    # Always dispatch on the user's explicit destination choice, never on classification.
     now = datetime.now(timezone.utc)
     try:
-        if doc_type == DocumentType.RECEIPT:
+        if payload.destination == ImportDestination.INVENTORY:
             summary = _apply_receipt_items(db, household_id, doc, payload)
         else:
             summary = _apply_handwritten_list_items(db, household_id, payload)
+
+        summary["destination"] = payload.destination.value
+        summary["document_type"] = doc.document_type
 
         doc.is_applied = True
         doc.applied_at = now
@@ -456,21 +454,22 @@ def _apply_receipt_items(
             created_items.append(new_item.name)
 
         if entry.unit_price is not None or entry.line_total is not None:
-            db.add(
-                ReceiptPrice(
-                    household_id=household_id,
-                    document_import_id=doc.id,
-                    inventory_item_id=target_item_id,
-                    item_name=entry.name,
-                    store_name=payload.store_name,
-                    purchase_date=payload.purchase_date,
-                    quantity=entry.quantity,
-                    unit=entry.unit.value,
-                    unit_price=entry.unit_price,
-                    line_total=entry.line_total,
+            if doc.document_type == DocumentType.RECEIPT.value:
+                db.add(
+                    ReceiptPrice(
+                        household_id=household_id,
+                        document_import_id=doc.id,
+                        inventory_item_id=target_item_id,
+                        item_name=entry.name,
+                        store_name=payload.store_name,
+                        purchase_date=payload.purchase_date,
+                        quantity=entry.quantity,
+                        unit=entry.unit.value,
+                        unit_price=entry.unit_price,
+                        line_total=entry.line_total,
+                    )
                 )
-            )
-            prices_recorded += 1
+                prices_recorded += 1
 
     return {
         "workflow": "RECEIPT",

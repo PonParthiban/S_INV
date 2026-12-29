@@ -463,6 +463,7 @@ def test_real_pdf_processing_and_receipt_confirmation(client: TestClient, storag
     bad_unit = client.post(
         f"{base}/{doc_id}/confirm",
         json={
+            "destination": "INVENTORY",
             "receipt_items": [
                 {
                     "action": "increase",
@@ -472,7 +473,7 @@ def test_real_pdf_processing_and_receipt_confirmation(client: TestClient, storag
                     "quantity": "2",
                     "unit": "kg",
                 }
-            ]
+            ],
         },
         headers=headers,
     )
@@ -482,6 +483,7 @@ def test_real_pdf_processing_and_receipt_confirmation(client: TestClient, storag
     confirmed = client.post(
         f"{base}/{doc_id}/confirm",
         json={
+            "destination": "INVENTORY",
             "store_name": "Example Supermarket",
             "purchase_date": "2026-12-29",
             "receipt_items": [
@@ -509,6 +511,7 @@ def test_real_pdf_processing_and_receipt_confirmation(client: TestClient, storag
     )
     assert confirmed.status_code == 200, confirmed.text
     summary = confirmed.json()["summary"]
+    assert summary["destination"] == "INVENTORY"
     assert summary["updated"] == ["Milk"]
     assert summary["created"] == ["Basmati Rice"]
     assert summary["prices_recorded"] == 2
@@ -525,7 +528,7 @@ def test_real_pdf_processing_and_receipt_confirmation(client: TestClient, storag
     # Duplicate confirmation rejected (409)
     dup_confirm = client.post(
         f"{base}/{doc_id}/confirm",
-        json={"receipt_items": []},
+        json={"destination": "INVENTORY", "receipt_items": []},
         headers=headers,
     )
     assert dup_confirm.status_code == 409
@@ -555,7 +558,10 @@ def test_handwritten_list_confirmation_and_duplicate_skipping(
     doc_id = uploaded["id"]
 
     # Confirming unprocessed document rejected
-    assert client.post(f"{base}/{doc_id}/confirm", json={}, headers=headers).status_code == 409
+    assert (
+        client.post(f"{base}/{doc_id}/confirm", json={"destination": "SHOPPING_LIST"}, headers=headers).status_code
+        == 409
+    )
 
     # Mock OCR text output (image Tesseract binary may not be installed on dev host)
     monkeypatch.setattr(
@@ -575,19 +581,143 @@ def test_handwritten_list_confirmation_and_duplicate_skipping(
     confirmed = client.post(
         f"{base}/{doc_id}/confirm",
         json={
+            "destination": "SHOPPING_LIST",
             "shopping_items": [
                 {"name": "Rice", "category": "Grains", "quantity": "5", "unit": "kg"},
                 {"name": "Milk", "category": "Dairy", "quantity": "2", "unit": "L"},
                 {"name": "Apples", "category": "Produce", "quantity": "6", "unit": "pcs"},
-            ]
+            ],
         },
         headers=headers,
     )
     assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["summary"]["destination"] == "SHOPPING_LIST"
     assert confirmed.json()["summary"]["added"] == ["Rice", "Apples"]
     assert confirmed.json()["summary"]["skipped"] == ["Milk"]
     assert client.get(f"/api/v1/households/{hid}/inventory", headers=headers).json()["total"] == 0
     assert client.get(f"/api/v1/households/{hid}/shopping-list", headers=headers).json()["total"] == 3
+
+
+def test_cross_destination_confirmation_and_invalid_destination(
+    client: TestClient,
+    storage_dir: Path,
+    monkeypatch,
+) -> None:
+    headers = _register_and_login(client, "owner@example.com", "Owner")
+    hid = _create_household(client, headers)
+    base = f"/api/v1/households/{hid}/document-imports"
+
+    # 1. Receipt -> Shopping List (leaves inventory untouched, creates ZERO ReceiptPrice rows)
+    client.post(
+        f"/api/v1/households/{hid}/shopping-list",
+        json={"name": "Milk", "category": "Dairy", "quantity": "1", "unit": "L"},
+        headers=headers,
+    )
+    receipt_pdf = _make_text_pdf_bytes(
+        ["Fresh Mart", "Date: 2026-12-29", "Milk 2 L 120.00", "Oats 1 kg 95.00", "TOTAL 215.00"]
+    )
+    receipt_doc_id = client.post(
+        f"{base}/upload",
+        files={"file": ("r_to_shop.pdf", receipt_pdf, "application/pdf")},
+        headers=headers,
+    ).json()["id"]
+    assert client.post(f"{base}/{receipt_doc_id}/process", headers=headers).json()["document_type"] == "RECEIPT"
+
+    # Missing or invalid destination -> 422
+    assert client.post(f"{base}/{receipt_doc_id}/confirm", json={}, headers=headers).status_code == 422
+    assert (
+        client.post(f"{base}/{receipt_doc_id}/confirm", json={"destination": "INVALID"}, headers=headers).status_code
+        == 422
+    )
+
+    r_to_shop = client.post(
+        f"{base}/{receipt_doc_id}/confirm",
+        json={
+            "destination": "SHOPPING_LIST",
+            "shopping_items": [
+                {"name": "Milk", "category": "Dairy", "quantity": "2", "unit": "L"},
+                {"name": "Oats", "category": "Grains", "quantity": "1", "unit": "kg", "notes": "Rolled oats"},
+            ],
+        },
+        headers=headers,
+    )
+    assert r_to_shop.status_code == 200, r_to_shop.text
+    assert r_to_shop.json()["summary"]["destination"] == "SHOPPING_LIST"
+    assert r_to_shop.json()["summary"]["added"] == ["Oats"]
+    assert r_to_shop.json()["summary"]["skipped"] == ["Milk"]
+    assert client.get(f"/api/v1/households/{hid}/inventory", headers=headers).json()["total"] == 0
+    with get_session_factory()() as db:
+        assert (
+            db.scalars(
+                select(ReceiptPrice).where(ReceiptPrice.document_import_id == uuid.UUID(receipt_doc_id))
+            ).all()
+            == []
+        )
+
+    # Repeated confirmation rejected
+    assert (
+        client.post(
+            f"{base}/{receipt_doc_id}/confirm",
+            json={"destination": "SHOPPING_LIST", "shopping_items": []},
+            headers=headers,
+        ).status_code
+        == 409
+    )
+
+    # 2. Handwritten list -> Inventory (creates/increments inventory, touches NO shopping list)
+    sugar_inv = client.post(
+        f"/api/v1/households/{hid}/inventory",
+        json={"name": "Sugar", "category": "Spices", "quantity": "1", "unit": "kg", "minimum_stock": "0"},
+        headers=headers,
+    ).json()
+    list_doc_id = client.post(
+        f"{base}/upload",
+        files={"file": ("list_to_inv.png", _make_png_bytes(), "image/png")},
+        headers=headers,
+    ).json()["id"]
+    monkeypatch.setattr(
+        "app.api.routes.document_imports.extract_document_text",
+        lambda _path, _ct: OcrResult(
+            text="Grocery List\n- Sugar 2 kg\n- Tea 1 packets",
+            engine="tesseract-mock",
+            confidence=84.0,
+            page_count=1,
+        ),
+    )
+    assert client.post(f"{base}/{list_doc_id}/process", headers=headers).json()["document_type"] == "HANDWRITTEN_LIST"
+
+    l_to_inv = client.post(
+        f"{base}/{list_doc_id}/confirm",
+        json={
+            "destination": "INVENTORY",
+            "receipt_items": [
+                {
+                    "action": "increase",
+                    "existing_inventory_item_id": sugar_inv["id"],
+                    "name": "Sugar",
+                    "category": "Spices",
+                    "quantity": "2",
+                    "unit": "kg",
+                },
+                {
+                    "action": "create",
+                    "name": "Tea",
+                    "category": "Beverages",
+                    "quantity": "1",
+                    "unit": "packets",
+                },
+            ],
+        },
+        headers=headers,
+    )
+    assert l_to_inv.status_code == 200, l_to_inv.text
+    assert l_to_inv.json()["summary"]["destination"] == "INVENTORY"
+    assert l_to_inv.json()["summary"]["updated"] == ["Sugar"]
+    assert l_to_inv.json()["summary"]["created"] == ["Tea"]
+    assert l_to_inv.json()["summary"]["prices_recorded"] == 0
+    assert Decimal(client.get(f"/api/v1/households/{hid}/inventory/{sugar_inv['id']}", headers=headers).json()["quantity"]) == Decimal("3")
+    # Shopping list unchanged (still Milk + Oats = 2)
+    assert client.get(f"/api/v1/households/{hid}/shopping-list", headers=headers).json()["total"] == 2
 
 
 def test_failed_processing_optional_ai_and_household_isolation(
@@ -635,7 +765,10 @@ def test_failed_processing_optional_ai_and_household_isolation(
     assert "Tesseract" in (ocr_fail["error_message"] or "")
 
     # Failed document cannot be confirmed
-    assert client.post(f"{base1}/{doc_id}/confirm", json={}, headers=h1_headers).status_code == 409
+    assert (
+        client.post(f"{base1}/{doc_id}/confirm", json={"destination": "INVENTORY"}, headers=h1_headers).status_code
+        == 409
+    )
 
 
 def test_receipt_confirm_rollback_on_db_error(client: TestClient, storage_dir: Path, monkeypatch) -> None:
@@ -677,9 +810,10 @@ def test_receipt_confirm_rollback_on_db_error(client: TestClient, storage_dir: P
                 resp = test_client.post(
                     f"{base}/{doc_id}/confirm",
                     json={
+                        "destination": "INVENTORY",
                         "receipt_items": [
                             {"action": "create", "name": "Rice", "category": "Grains", "quantity": "2", "unit": "kg"}
-                        ]
+                        ],
                     },
                     headers=headers,
                 )

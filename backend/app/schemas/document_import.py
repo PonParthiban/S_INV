@@ -15,6 +15,11 @@ class ReceiptConfirmAction(str, Enum):
     SKIP = "skip"
 
 
+class ImportDestination(str, Enum):
+    INVENTORY = "INVENTORY"
+    SHOPPING_LIST = "SHOPPING_LIST"
+
+
 class ExtractedItem(BaseModel):
     name: str = Field(min_length=1, max_length=150)
     category: ItemCategory | None = None
@@ -131,6 +136,7 @@ class ConfirmShoppingItem(BaseModel):
 
 
 class DocumentConfirmRequest(BaseModel):
+    destination: ImportDestination
     store_name: str | None = Field(default=None, max_length=150)
     purchase_date: date | None = None
     receipt_items: list[ConfirmReceiptItem] = Field(default_factory=list)

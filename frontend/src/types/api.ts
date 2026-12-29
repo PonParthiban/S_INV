@@ -285,6 +285,8 @@ export type DocumentProcessingStatus = "PENDING" | "PROCESSING" | "COMPLETED" | 
 
 export type ReceiptConfirmAction = "increase" | "create" | "skip";
 
+export type ImportDestination = "INVENTORY" | "SHOPPING_LIST";
+
 export interface ExtractedItem {
   name: string;
   category: ItemCategory | null;
@@ -359,6 +361,7 @@ export interface ConfirmShoppingItemPayload {
 }
 
 export interface DocumentConfirmPayload {
+  destination: ImportDestination;
   store_name?: string | null;
   purchase_date?: string | null;
   receipt_items?: ConfirmReceiptItemPayload[];

@@ -4,7 +4,7 @@ import { Link } from "react-router-dom";
 
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { EmptyState, ErrorBanner, LoadingSpinner } from "../components/EmptyState";
-import { HouseholdsIcon, PlusIcon, ScanIcon, TrashIcon } from "../components/Icons";
+import { HouseholdsIcon, InventoryIcon, PlusIcon, ScanIcon, ShoppingCartIcon, TrashIcon } from "../components/Icons";
 import { useHouseholds } from "../context/HouseholdContext";
 import { useToast } from "../context/ToastContext";
 import { getApiErrorMessage } from "../lib/api";
@@ -23,6 +23,7 @@ import type {
   DocumentImport,
   DocumentProcessingStatus,
   DocumentType,
+  ImportDestination,
   InventoryItem,
   ItemCategory,
   ItemUnit,
@@ -102,10 +103,12 @@ export function DocumentScannerPage() {
   const [storeName, setStoreName] = useState("");
   const [purchaseDate, setPurchaseDate] = useState("");
   const [rows, setRows] = useState<EditableRow[]>([]);
+  const [destination, setDestination] = useState<ImportDestination | "">("");
 
   const selectedDoc = imports.find((entry) => entry.id === selectedId) ?? null;
 
   const syncReviewState = useCallback((doc: DocumentImport | null) => {
+    setDestination("");
     if (!doc) {
       setStoreName("");
       setPurchaseDate("");
@@ -252,6 +255,10 @@ export function DocumentScannerPage() {
 
   const handleConfirm = async () => {
     if (!activeHousehold || !selectedDoc) return;
+    if (!destination) {
+      toast.error("Please choose where to add these items (Inventory or Shopping List).");
+      return;
+    }
     const activeRows = rows.filter((row) => row.action !== "skip");
     if (activeRows.length === 0) {
       toast.error("Add or keep at least one item before confirming.");
@@ -272,7 +279,7 @@ export function DocumentScannerPage() {
         toast.error(`Select a unit for "${row.name}".`);
         return;
       }
-      if (selectedDoc.document_type === "RECEIPT" && row.action === "increase") {
+      if (destination === "INVENTORY" && row.action === "increase") {
         if (!row.existing_inventory_item_id) {
           toast.error(`Select an existing inventory item to increase for "${row.name}".`);
           return;
@@ -280,7 +287,7 @@ export function DocumentScannerPage() {
         const matched = inventoryItems.find((i) => i.id === row.existing_inventory_item_id);
         if (matched && matched.unit !== row.unit) {
           toast.error(
-            `Unit mismatch for "${matched.name}": inventory uses ${matched.unit}, receipt has ${row.unit}.`,
+            `Unit mismatch for "${matched.name}": inventory uses ${matched.unit}, item has ${row.unit}.`,
           );
           return;
         }
@@ -290,8 +297,9 @@ export function DocumentScannerPage() {
     setIsConfirming(true);
     try {
       const payload =
-        selectedDoc.document_type === "RECEIPT"
+        destination === "INVENTORY"
           ? {
+              destination,
               store_name: storeName.trim() || null,
               purchase_date: purchaseDate.trim() || null,
               receipt_items: rows.map((row) => ({
@@ -308,6 +316,7 @@ export function DocumentScannerPage() {
               })),
             }
           : {
+              destination,
               shopping_items: activeRows.map((row) => ({
                 name: row.name.trim(),
                 category: row.category,
@@ -323,9 +332,9 @@ export function DocumentScannerPage() {
       );
       syncReviewState(result.document);
       toast.success(
-        selectedDoc.document_type === "RECEIPT"
-          ? "Receipt applied to pantry inventory."
-          : "Approved items added to shopping list.",
+        destination === "INVENTORY"
+          ? "Items confirmed and added to pantry inventory."
+          : "Items confirmed and added to shopping list.",
       );
     } catch (err) {
       toast.error(getApiErrorMessage(err, "Could not confirm import."));
@@ -554,9 +563,18 @@ export function DocumentScannerPage() {
 
               {selectedDoc.is_applied && selectedDoc.applied_summary && (
                 <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
-                  <p className="font-semibold">This import has been confirmed and applied.</p>
+                  <p className="font-semibold">
+                    Confirmed &amp; applied to{" "}
+                    {(selectedDoc.applied_summary.destination === "SHOPPING_LIST" ||
+                      selectedDoc.applied_summary.workflow === "HANDWRITTEN_LIST")
+                      ? "Shopping List"
+                      : "Inventory"}
+                    .
+                  </p>
                   <p className="mt-1 text-xs">
-                    {selectedDoc.applied_summary.workflow === "RECEIPT"
+                    {(selectedDoc.applied_summary.destination === "INVENTORY" ||
+                      (!selectedDoc.applied_summary.destination &&
+                        selectedDoc.applied_summary.workflow === "RECEIPT"))
                       ? `Created: ${(selectedDoc.applied_summary.created as string[])?.length ?? 0}, Updated: ${(selectedDoc.applied_summary.updated as string[])?.length ?? 0}, Prices saved: ${selectedDoc.applied_summary.prices_recorded ?? 0}`
                       : `Added to shopping list: ${(selectedDoc.applied_summary.added as string[])?.length ?? 0}, Skipped duplicates: ${(selectedDoc.applied_summary.skipped as string[])?.length ?? 0}`}
                   </p>
@@ -570,7 +588,7 @@ export function DocumentScannerPage() {
                       htmlFor="doc-classification"
                       className="text-xs font-semibold tracking-wider text-stone-500 uppercase"
                     >
-                      Document type
+                      Detected document type
                     </label>
                     <select
                       id="doc-classification"
@@ -584,8 +602,8 @@ export function DocumentScannerPage() {
                       }
                       className="h-9 rounded-lg border border-stone-200 bg-white px-3 text-sm font-medium text-stone-800 disabled:opacity-60"
                     >
-                      <option value="RECEIPT">Receipt (updates inventory)</option>
-                      <option value="HANDWRITTEN_LIST">Handwritten list (adds to shopping list)</option>
+                      <option value="RECEIPT">Receipt</option>
+                      <option value="HANDWRITTEN_LIST">Handwritten list</option>
                       <option value="UNKNOWN">Unknown</option>
                     </select>
                   </div>
@@ -635,8 +653,8 @@ export function DocumentScannerPage() {
                     </div>
                   )}
 
-                  {!selectedDoc.is_applied && selectedDoc.document_type !== "UNKNOWN" && (
-                    <div className="space-y-3">
+                  {!selectedDoc.is_applied && (
+                    <div className="space-y-4">
                       <div className="flex items-center justify-between">
                         <h3 className="text-sm font-semibold text-stone-900">
                           Review extracted items ({rows.length})
@@ -732,10 +750,10 @@ export function DocumentScannerPage() {
                               </button>
                             </div>
 
-                            {selectedDoc.document_type === "RECEIPT" ? (
+                            {destination === "INVENTORY" ? (
                               <div className="grid grid-cols-2 gap-2 sm:grid-cols-12">
                                 <select
-                                  aria-label="Receipt item action"
+                                  aria-label="Inventory action"
                                   value={row.action}
                                   onChange={(event) =>
                                     updateRow(row.localId, {
@@ -794,7 +812,7 @@ export function DocumentScannerPage() {
                                   className="h-9 rounded-lg border border-stone-200 bg-white px-2.5 text-xs sm:col-span-2"
                                 />
                               </div>
-                            ) : (
+                            ) : destination === "SHOPPING_LIST" ? (
                               <input
                                 type="text"
                                 aria-label="Notes"
@@ -805,28 +823,92 @@ export function DocumentScannerPage() {
                                 }
                                 className="h-9 w-full rounded-lg border border-stone-200 bg-white px-2.5 text-xs"
                               />
-                            )}
+                            ) : null}
                           </div>
                         ))}
                       </div>
 
-                      <div className="flex flex-col items-start justify-between gap-3 border-t border-stone-100 pt-4 sm:flex-row sm:items-center">
+                      {/* Destination Selection */}
+                      <fieldset className="space-y-2.5 border-t border-stone-100 pt-4">
+                        <legend className="text-sm font-semibold text-stone-900">
+                          Where would you like to add these items?
+                        </legend>
+                        <div className="grid gap-3 sm:grid-cols-2">
+                          <label
+                            className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 transition ${
+                              destination === "INVENTORY"
+                                ? "border-emerald-600 bg-emerald-50/60 ring-1 ring-emerald-600"
+                                : "border-stone-200 bg-white hover:border-stone-300"
+                            }`}
+                          >
+                            <input
+                              type="radio"
+                              name="import-destination"
+                              value="INVENTORY"
+                              checked={destination === "INVENTORY"}
+                              onChange={() => setDestination("INVENTORY")}
+                              className="mt-1 h-4 w-4 accent-emerald-700"
+                            />
+                            <div className="min-w-0">
+                              <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-stone-900">
+                                <InventoryIcon className="h-4 w-4 text-emerald-700" />
+                                Inventory
+                              </span>
+                              <p className="mt-0.5 text-xs text-stone-500">
+                                Create new items or increment existing stock. Preserves receipt prices.
+                              </p>
+                            </div>
+                          </label>
+
+                          <label
+                            className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 transition ${
+                              destination === "SHOPPING_LIST"
+                                ? "border-emerald-600 bg-emerald-50/60 ring-1 ring-emerald-600"
+                                : "border-stone-200 bg-white hover:border-stone-300"
+                            }`}
+                          >
+                            <input
+                              type="radio"
+                              name="import-destination"
+                              value="SHOPPING_LIST"
+                              checked={destination === "SHOPPING_LIST"}
+                              onChange={() => setDestination("SHOPPING_LIST")}
+                              className="mt-1 h-4 w-4 accent-emerald-700"
+                            />
+                            <div className="min-w-0">
+                              <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-stone-900">
+                                <ShoppingCartIcon className="h-4 w-4 text-emerald-700" />
+                                Shopping List
+                              </span>
+                              <p className="mt-0.5 text-xs text-stone-500">
+                                Add items to buy later. Skips duplicate pending items and leaves stock unchanged.
+                              </p>
+                            </div>
+                          </label>
+                        </div>
+                      </fieldset>
+
+                      <div className="flex flex-col items-start justify-between gap-3 pt-1 sm:flex-row sm:items-center">
                         <p className="text-xs text-stone-500">
-                          {selectedDoc.document_type === "RECEIPT"
-                            ? "Prices are stored separately from inventory quantities."
-                            : "Duplicate pending shopping list items will be skipped automatically."}
+                          {destination === "INVENTORY"
+                            ? "Receipt prices are stored separately from inventory quantities."
+                            : destination === "SHOPPING_LIST"
+                              ? "Duplicate pending shopping list items will be skipped automatically."
+                              : "Select Inventory or Shopping List above to confirm."}
                         </p>
                         <button
                           type="button"
-                          disabled={isConfirming}
+                          disabled={isConfirming || !destination}
                           onClick={() => void handleConfirm()}
-                          className="inline-flex h-10 shrink-0 items-center justify-center rounded-xl bg-emerald-700 px-5 text-sm font-semibold text-white shadow-sm hover:bg-emerald-800 disabled:opacity-50"
+                          className="inline-flex h-10 shrink-0 items-center justify-center rounded-xl bg-emerald-700 px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-800 disabled:opacity-45"
                         >
                           {isConfirming
                             ? "Applying…"
-                            : selectedDoc.document_type === "RECEIPT"
-                              ? "Confirm & add to inventory"
-                              : "Confirm & add to shopping list"}
+                            : destination === "INVENTORY"
+                              ? "Confirm & Add to Inventory"
+                              : destination === "SHOPPING_LIST"
+                                ? "Confirm & Add to Shopping List"
+                                : "Select a Destination to Confirm"}
                         </button>
                       </div>
                     </div>
