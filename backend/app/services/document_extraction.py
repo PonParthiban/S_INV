@@ -92,10 +92,33 @@ _NOISE_RECEIPT_RE = re.compile(
 )
 _SEPARATOR_RE = re.compile(r"^[\s\-=*_./:#]+$")
 _LEADING_QTY_RE = re.compile(r"^\s*(\d+(?:\.\d{1,3})?)\s*(?:x|X|\*)?\s+(.+)$")
+_LEADING_MULT_RE = re.compile(r"^\s*(\d+(?:\.\d{1,3})?)\s*(?:x|X|\*)\s+(.+)$")
+_TRAILING_BARE_QTY_RE = re.compile(r"^(.*\S)\s+(\d+(?:\.\d{1,3})?)\s*$")
+_NON_QTY_PREFIX_RE = re.compile(r"(?:#|\bno\.?|\breg|\btrans|\bitem|\border|\bbill|\broom|\btable)\s*$", re.IGNORECASE)
 _TRAILING_UNIT_RE = re.compile(
     r"\s+\b(pcs?|pieces?|pkts?|packets?|packs?|kgs?|kilo|gms?|grams?|ml|ltrs?|litres?|liters?|lt)\b\s*$",
     re.IGNORECASE,
 )
+_UNSUPPORTED_UNIT_RE = re.compile(
+    r"\b(\d+(?:\.\d{1,3})?)\s*(gal|gallon|gallons|oz|fl\.?\s*oz|lbs?|pounds?|pints?|quarts?|dozen|doz|bottles?|btl|boxes?|cans?|jars?|bags?|trays?)\b",
+    re.IGNORECASE,
+)
+_MAX_PLAUSIBLE_BARE_QTY = Decimal("999")
+
+
+def _extract_trailing_bare_qty(text: str) -> tuple[str, Decimal | None]:
+    match = _TRAILING_BARE_QTY_RE.match(text)
+    if not match:
+        return text, None
+    prefix, raw_qty = match.group(1).strip(), match.group(2)
+    if not prefix or not any(ch.isalpha() for ch in prefix):
+        return text, None
+    if _NON_QTY_PREFIX_RE.search(prefix):
+        return text, None
+    qty = _safe_decimal(raw_qty)
+    if qty is None or qty <= 0 or qty > _MAX_PLAUSIBLE_BARE_QTY:
+        return text, None
+    return prefix, qty
 
 
 def _safe_decimal(raw: str | None) -> Decimal | None:
@@ -255,35 +278,114 @@ def extract_receipt_data(text: str, ocr_confidence: float | None = None) -> Extr
         unit: ItemUnit | None = None
         review_reasons: list[str] = []
 
+        # Step A: explicit leading multiplier (e.g., "2 x Milk 1 L" or "2 x Brown Bread packets")
+        leading_mult: Decimal | None = None
+        mult_match = _LEADING_MULT_RE.match(before_price)
+        if mult_match:
+            parsed_mult = _safe_decimal(mult_match.group(1))
+            if parsed_mult is not None and parsed_mult > 0:
+                leading_mult = parsed_mult
+                before_price = mult_match.group(2).strip()
+
+        # Check for a trailing bare line quantity (e.g., "Milk 1 gal 2", "Bread 1", "Bananas 3")
+        without_trailing, trailing_qty = _extract_trailing_bare_qty(before_price)
+
+        # Step B: supported inline quantity + unit (e.g., "2 L", "1L", "500ml", "5 kg")
         qty_unit_match = _QTY_UNIT_INLINE_RE.search(before_price)
         if qty_unit_match:
-            parsed_qty = _safe_decimal(qty_unit_match.group(1))
-            if parsed_qty is not None and parsed_qty > 0:
-                quantity = parsed_qty
-            unit = _normalize_unit(qty_unit_match.group(2))
-            before_price = (
-                before_price[: qty_unit_match.start()] + " " + before_price[qty_unit_match.end() :]
-            ).strip()
+            inline_qty = _safe_decimal(qty_unit_match.group(1))
+            inline_unit = _normalize_unit(qty_unit_match.group(2))
+            if trailing_qty is not None and qty_unit_match.end() <= len(without_trailing):
+                # Format like "Milk 1 L 2 $6.98": trailing number is line qty; keep size in name.
+                quantity = trailing_qty
+                unit = None
+                before_price = without_trailing
+                review_reasons.append(
+                    f"Package size ({qty_unit_match.group(0).strip()}) and quantity ({trailing_qty}) detected; confirm unit"
+                )
+            elif leading_mult is not None:
+                if inline_qty == Decimal("1"):
+                    quantity = leading_mult
+                    unit = inline_unit
+                    before_price = (
+                        before_price[: qty_unit_match.start()]
+                        + " "
+                        + before_price[qty_unit_match.end() :]
+                    ).strip()
+                else:
+                    # e.g., "2 x Oil 500 ml": do not silently multiply pack size.
+                    quantity = leading_mult
+                    unit = None
+                    review_reasons.append(
+                        f"Package size ({qty_unit_match.group(0).strip()}) detected; confirm quantity and unit"
+                    )
+            else:
+                if inline_qty is not None and inline_qty > 0:
+                    quantity = inline_qty
+                unit = inline_unit
+                before_price = (
+                    before_price[: qty_unit_match.start()]
+                    + " "
+                    + before_price[qty_unit_match.end() :]
+                ).strip()
         else:
-            lead_qty_match = _LEADING_QTY_RE.match(before_price)
-            if lead_qty_match:
-                parsed_qty = _safe_decimal(lead_qty_match.group(1))
+            # Step C: no supported inline qty+unit; check trailing bare qty, leading qty,
+            # and unsupported units (e.g., "gal") without ever inventing or converting units.
+            unsupported_match = _UNSUPPORTED_UNIT_RE.search(before_price)
+            if trailing_qty is not None and leading_mult is None:
+                quantity = trailing_qty
+                before_price = without_trailing
+                if unsupported_match:
+                    raw_unit = unsupported_match.group(2).strip()
+                    review_reasons.append(
+                        f"Unsupported unit '{raw_unit}' detected; select a supported unit (pcs, packets, g, kg, ml, L)"
+                    )
+            elif leading_mult is not None:
+                quantity = leading_mult
+                trailing_unit_match = _TRAILING_UNIT_RE.search(before_price)
+                if trailing_unit_match:
+                    unit = _normalize_unit(trailing_unit_match.group(1))
+                    before_price = before_price[: trailing_unit_match.start()].strip()
+                elif unsupported_match:
+                    raw_unit = unsupported_match.group(2).strip()
+                    review_reasons.append(
+                        f"Unsupported unit '{raw_unit}' detected; select a supported unit (pcs, packets, g, kg, ml, L)"
+                    )
+            elif unsupported_match:
+                parsed_qty = _safe_decimal(unsupported_match.group(1))
                 if parsed_qty is not None and parsed_qty > 0:
                     quantity = parsed_qty
-                    before_price = lead_qty_match.group(2).strip()
-                    trailing_unit_match = _TRAILING_UNIT_RE.search(before_price)
-                    if trailing_unit_match:
-                        unit = _normalize_unit(trailing_unit_match.group(1))
-                        before_price = before_price[: trailing_unit_match.start()].strip()
+                raw_unit = unsupported_match.group(2).strip()
+                before_price = (
+                    before_price[: unsupported_match.start()]
+                    + " "
+                    + before_price[unsupported_match.end() :]
+                ).strip()
+                review_reasons.append(
+                    f"Unsupported unit '{raw_unit}' detected; select a supported unit (pcs, packets, g, kg, ml, L)"
+                )
+            else:
+                lead_qty_match = _LEADING_QTY_RE.match(before_price)
+                if lead_qty_match:
+                    parsed_qty = _safe_decimal(lead_qty_match.group(1))
+                    if parsed_qty is not None and parsed_qty > 0:
+                        quantity = parsed_qty
+                        before_price = lead_qty_match.group(2).strip()
+                        trailing_unit_match = _TRAILING_UNIT_RE.search(before_price)
+                        if trailing_unit_match:
+                            unit = _normalize_unit(trailing_unit_match.group(1))
+                            before_price = before_price[: trailing_unit_match.start()].strip()
 
         name = re.sub(r"\s+", " ", before_price).strip(" -:;,.")
         name = re.sub(r"\s+[@xX]$", "", name).strip()
         if not name or not any(ch.isalpha() for ch in name):
             continue
 
-        if quantity is None:
+        if quantity is None and "Quantity not found" not in review_reasons:
             review_reasons.append("Quantity not found")
-        if unit is None:
+        if unit is None and not review_reasons:
+            review_reasons.append("Unit not detected")
+        elif unit is None and all("unit" not in reason.lower() for reason in review_reasons):
             review_reasons.append("Unit not detected")
         if unit_price is None and quantity is not None and line_total is not None and quantity > 0:
             # Leave unit_price None rather than inventing one unless explicitly printed.

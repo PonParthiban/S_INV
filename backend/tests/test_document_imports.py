@@ -218,6 +218,93 @@ def test_classification_and_extraction_rules() -> None:
     assert us_receipt.items[0].unit is not None and us_receipt.items[0].unit.value == "packets"
     assert us_receipt.items[1].name == "Trail Mix"
 
+
+def test_receipt_quantity_and_unit_formats_and_ambiguity() -> None:
+    # Exact raw OCR text captured from real grocery-receipt.png upload
+    real_ocr_text = """FRESH MARKET
+Everyday groceries
+12 Oak Street
+Springfield, USA 12345
+(555) 010-0199
+DATE: @3/18/2027 TIME: 14:05
+Milk 1 gal 2 $6.98
+Bread 1 $2.99
+Bananas 3 $2.07
+SUBTOTAL $12.04
+TAX (8%) $0.96
+TOTAL $13.00
+Cash Tendered $20.00
+REG 4 CASHIER Sam
+TRANS #10442"""
+    real_parsed = extract_receipt_data(real_ocr_text, ocr_confidence=90.0)
+    assert real_parsed.store_name == "FRESH MARKET"
+    assert real_parsed.purchase_date is not None and real_parsed.purchase_date.isoformat() == "2027-03-18"
+    assert real_parsed.total_amount == Decimal("13.00")
+    assert len(real_parsed.items) == 3
+
+    milk_real, bread_real, bananas_real = real_parsed.items
+    # Trailing qty=2 extracted; unsupported unit 'gal' NOT invented/converted, flagged for review
+    assert milk_real.name == "Milk 1 gal"
+    assert milk_real.quantity == Decimal("2")
+    assert milk_real.unit is None
+    assert milk_real.line_total == Decimal("6.98")
+    assert milk_real.needs_review is True
+    assert any("gal" in r.lower() for r in milk_real.review_reasons)
+
+    # Trailing bare quantities extracted; units NOT invented, flagged for review
+    assert bread_real.name == "Bread"
+    assert bread_real.quantity == Decimal("1")
+    assert bread_real.unit is None
+    assert bread_real.line_total == Decimal("2.99")
+    assert bread_real.needs_review is True
+    assert "Unit not detected" in bread_real.review_reasons
+
+    assert bananas_real.name == "Bananas"
+    assert bananas_real.quantity == Decimal("3")
+    assert bananas_real.unit is None
+    assert bananas_real.line_total == Decimal("2.07")
+    assert bananas_real.needs_review is True
+    assert "Unit not detected" in bananas_real.review_reasons
+
+    # Comprehensive common supermarket formats + OCR spacing + numbers in names
+    varied_text = """SUPER MART
+2026-12-29
+Milk 2 L 120.00
+2 x Milk 1 L 120.00
+Milk 1L 120.00
+Juice 500ml 45.00
+Bread 2 packets 5.98
+Bananas 3 pcs 2.07
+Rice 5 kg 450.00
+Eggs 12 pcs 90.00
+Milk 1 gal 6.98
+2 x Oil 500 ml 200.00
+7 Up 1 L 2.50
+Oats 1.5 kg 180.00
+TOTAL 1342.55"""
+    parsed = extract_receipt_data(varied_text)
+    by_index = parsed.items
+    assert len(by_index) == 12
+
+    assert (by_index[0].name, by_index[0].quantity, by_index[0].unit.value) == ("Milk", Decimal("2"), "L")
+    assert (by_index[1].name, by_index[1].quantity, by_index[1].unit.value) == ("Milk", Decimal("2"), "L")
+    assert (by_index[2].name, by_index[2].quantity, by_index[2].unit.value) == ("Milk", Decimal("1"), "L")
+    assert (by_index[3].name, by_index[3].quantity, by_index[3].unit.value) == ("Juice", Decimal("500"), "ml")
+    assert (by_index[4].name, by_index[4].quantity, by_index[4].unit.value) == ("Bread", Decimal("2"), "packets")
+    assert (by_index[5].name, by_index[5].quantity, by_index[5].unit.value) == ("Bananas", Decimal("3"), "pcs")
+    assert (by_index[6].name, by_index[6].quantity, by_index[6].unit.value) == ("Rice", Decimal("5"), "kg")
+    assert (by_index[7].name, by_index[7].quantity, by_index[7].unit.value) == ("Eggs", Decimal("12"), "pcs")
+    # Unsupported unit 'gal' flagged, not silently converted
+    assert (by_index[8].name, by_index[8].quantity, by_index[8].unit) == ("Milk", Decimal("1"), None)
+    assert by_index[8].needs_review is True
+    # Multi-pack size not silently multiplied
+    assert (by_index[9].quantity, by_index[9].unit) == (Decimal("2"), None)
+    assert by_index[9].needs_review is True
+    # Product name with leading number preserved
+    assert (by_index[10].name, by_index[10].quantity, by_index[10].unit.value) == ("7 Up", Decimal("1"), "L")
+    # Decimal quantity preserved
+    assert (by_index[11].name, by_index[11].quantity, by_index[11].unit.value) == ("Oats", Decimal("1.5"), "kg")
+
     # Handwritten list classification & extraction
     list_text = """
     Grocery List

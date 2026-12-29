@@ -34,7 +34,7 @@ interface EditableRow {
   name: string;
   category: ItemCategory;
   quantity: string;
-  unit: ItemUnit;
+  unit: ItemUnit | "";
   unit_price: string;
   line_total: string;
   notes: string;
@@ -69,7 +69,7 @@ function buildEditableRows(doc: DocumentImport): EditableRow[] {
     name: item.name,
     category: item.category ?? "Other",
     quantity: item.quantity ?? "",
-    unit: item.unit ?? "pcs",
+    unit: item.unit ?? "",
     unit_price: item.unit_price ?? "",
     line_total: item.line_total ?? "",
     notes: item.notes ?? "",
@@ -268,6 +268,10 @@ export function DocumentScannerPage() {
         toast.error(`Enter a positive quantity for "${row.name}".`);
         return;
       }
+      if (!row.unit) {
+        toast.error(`Select a unit for "${row.name}".`);
+        return;
+      }
       if (selectedDoc.document_type === "RECEIPT" && row.action === "increase") {
         if (!row.existing_inventory_item_id) {
           toast.error(`Select an existing inventory item to increase for "${row.name}".`);
@@ -297,7 +301,7 @@ export function DocumentScannerPage() {
                 name: row.name.trim(),
                 category: row.category,
                 quantity: row.quantity.trim(),
-                unit: row.unit,
+                unit: row.unit as ItemUnit,
                 minimum_stock: "0",
                 unit_price: row.unit_price.trim() || null,
                 line_total: row.line_total.trim() || null,
@@ -308,7 +312,7 @@ export function DocumentScannerPage() {
                 name: row.name.trim(),
                 category: row.category,
                 quantity: row.quantity.trim(),
-                unit: row.unit,
+                unit: row.unit as ItemUnit,
                 notes: row.notes.trim() || null,
               })),
             };
@@ -703,10 +707,15 @@ export function DocumentScannerPage() {
                                 aria-label="Unit"
                                 value={row.unit}
                                 onChange={(event) =>
-                                  updateRow(row.localId, { unit: event.target.value as ItemUnit })
+                                  updateRow(row.localId, {
+                                    unit: event.target.value as ItemUnit | "",
+                                  })
                                 }
-                                className="h-9 rounded-lg border border-stone-200 bg-white px-2 text-xs sm:col-span-2"
+                                className={`h-9 rounded-lg border bg-white px-2 text-xs sm:col-span-2 ${
+                                  !row.unit ? "border-amber-400 text-amber-800" : "border-stone-200"
+                                }`}
                               >
+                                <option value="">Unit…</option>
                                 {UNITS.map((u) => (
                                   <option key={u} value={u}>
                                     {u}
