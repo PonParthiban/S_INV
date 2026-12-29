@@ -186,6 +186,7 @@ export interface ConsumptionRecord {
   id: string;
   household_id: string;
   inventory_item_id: string | null;
+  recorded_by: string | null;
   item_name: string;
   category: ItemCategory;
   quantity_consumed: string;
@@ -193,6 +194,132 @@ export interface ConsumptionRecord {
   consumed_at: string;
   notes: string | null;
   created_at: string;
+}
+
+export type AnalyticsPeriod = "daily" | "weekly" | "monthly";
+
+export type PredictionConfidence = "HIGH" | "MEDIUM" | "LOW" | "INSUFFICIENT_DATA";
+
+export type ConsumptionTrend = "INCREASING" | "DECREASING" | "STABLE" | "INSUFFICIENT_DATA";
+
+export type SuggestionStatus = "PENDING" | "CONFIRMED" | "EDITED" | "REJECTED" | "IGNORED";
+
+export type SuggestionAction = "CONFIRM" | "EDIT" | "REJECT" | "IGNORE";
+
+export interface ItemIntelligence {
+  inventory_item_id: string | null;
+  item_name: string;
+  category: ItemCategory;
+  unit: ItemUnit;
+  records_used: number;
+  unique_days: number;
+  span_days: number;
+  total_consumed: string;
+  last_consumed_at: string | null;
+  avg_interval_days: number | null;
+  frequency_per_week: number | null;
+  moving_avg_daily: string | null;
+  weighted_avg_daily: string | null;
+  avg_daily_consumption: string | null;
+  avg_weekly_consumption: string | null;
+  predicted_daily_quantity: string | null;
+  predicted_weekly_quantity: string | null;
+  weekday_factor: number | null;
+  coefficient_of_variation: number | null;
+  trend_direction: ConsumptionTrend;
+  trend_change_pct: number | null;
+  behavior_shift_detected: boolean;
+  confidence: PredictionConfidence;
+  confidence_reason: string;
+  current_stock: string | null;
+  estimated_days_remaining: number | null;
+  pattern_label: string;
+}
+
+export interface ConsumptionAnalyticsResponse {
+  period: AnalyticsPeriod;
+  window_days: number;
+  as_of_date: string;
+  total_records: number;
+  tracked_items_count: number;
+  behavior_shifts_count: number;
+  items: ItemIntelligence[];
+}
+
+export interface ConsumptionPredictionsResponse {
+  as_of_date: string;
+  items: ItemIntelligence[];
+}
+
+export interface PredictionAccuracySummary {
+  evaluated_count: number;
+  mean_absolute_error: number | null;
+  mean_percentage_error: number | null;
+  correction_count: number;
+}
+
+export interface PredictionHistoryRecord {
+  id: string;
+  inventory_item_id: string | null;
+  item_name: string;
+  category: ItemCategory;
+  unit: ItemUnit;
+  prediction_date: string;
+  window_days: number;
+  records_used: number;
+  predicted_daily_quantity: string | null;
+  predicted_weekly_quantity: string | null;
+  moving_avg_daily: string | null;
+  weighted_avg_daily: string | null;
+  trend_direction: ConsumptionTrend;
+  trend_change_pct: number | null;
+  behavior_shift_detected: boolean;
+  confidence: PredictionConfidence;
+  confidence_reason: string;
+  estimated_days_remaining: number | null;
+  actual_quantity: string | null;
+  error_amount: string | null;
+  user_corrected: boolean;
+  evaluated_at: string | null;
+  created_at: string;
+}
+
+export interface PredictionHistoryResponse {
+  items: PredictionHistoryRecord[];
+  accuracy: PredictionAccuracySummary;
+}
+
+export interface ConsumptionSuggestion {
+  id: string;
+  household_id: string;
+  inventory_item_id: string | null;
+  prediction_id: string | null;
+  consumption_record_id: string | null;
+  responded_by: string | null;
+  item_name: string;
+  category: ItemCategory;
+  unit: ItemUnit;
+  suggested_quantity: string;
+  confirmed_quantity: string | null;
+  suggestion_date: string;
+  status: SuggestionStatus;
+  confidence: PredictionConfidence;
+  message: string;
+  responded_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SuggestionRespondPayload {
+  action: SuggestionAction;
+  quantity_consumed?: string;
+  consumed_at?: string;
+  notes?: string | null;
+}
+
+export interface SuggestionRespondResponse {
+  suggestion: ConsumptionSuggestion;
+  consumption_record: ConsumptionRecord | null;
 }
 
 export interface ConsumptionCreatePayload {

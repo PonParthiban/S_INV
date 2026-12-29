@@ -1,10 +1,18 @@
 import { api } from "../lib/api";
 import type {
+  AnalyticsPeriod,
+  ConsumptionAnalyticsResponse,
   ConsumptionCreatePayload,
   ConsumptionListResponse,
+  ConsumptionPredictionsResponse,
   ConsumptionQueryParams,
   ConsumptionRecord,
+  ConsumptionSuggestion,
   ConsumptionSummary,
+  PredictionHistoryResponse,
+  SuggestionRespondPayload,
+  SuggestionRespondResponse,
+  SuggestionStatus,
 } from "../types/api";
 
 export async function listConsumption(
@@ -62,4 +70,75 @@ export async function deleteConsumptionRecord(
   recordId: string,
 ): Promise<void> {
   await api.delete(`/api/v1/households/${householdId}/consumption/${recordId}`);
+}
+
+export async function getConsumptionAnalytics(
+  householdId: string,
+  period: AnalyticsPeriod = "weekly",
+  signal?: AbortSignal,
+): Promise<ConsumptionAnalyticsResponse> {
+  const { data } = await api.get<ConsumptionAnalyticsResponse>(
+    `/api/v1/households/${householdId}/consumption/analytics`,
+    { params: { period }, signal },
+  );
+  return data;
+}
+
+export async function getConsumptionPredictions(
+  householdId: string,
+  refresh = true,
+  signal?: AbortSignal,
+): Promise<ConsumptionPredictionsResponse> {
+  const { data } = await api.get<ConsumptionPredictionsResponse>(
+    `/api/v1/households/${householdId}/consumption/predictions`,
+    { params: { refresh }, signal },
+  );
+  return data;
+}
+
+export async function getPredictionHistory(
+  householdId: string,
+  inventoryItemId?: string,
+  signal?: AbortSignal,
+): Promise<PredictionHistoryResponse> {
+  const params = inventoryItemId ? { inventory_item_id: inventoryItemId } : {};
+  const { data } = await api.get<PredictionHistoryResponse>(
+    `/api/v1/households/${householdId}/consumption/predictions/history`,
+    { params, signal },
+  );
+  return data;
+}
+
+export async function listConsumptionSuggestions(
+  householdId: string,
+  status?: SuggestionStatus,
+  signal?: AbortSignal,
+): Promise<ConsumptionSuggestion[]> {
+  const params = status ? { status } : {};
+  const { data } = await api.get<ConsumptionSuggestion[]>(
+    `/api/v1/households/${householdId}/consumption/suggestions`,
+    { params, signal },
+  );
+  return data;
+}
+
+export async function generateConsumptionSuggestions(
+  householdId: string,
+): Promise<ConsumptionSuggestion[]> {
+  const { data } = await api.post<ConsumptionSuggestion[]>(
+    `/api/v1/households/${householdId}/consumption/suggestions/generate`,
+  );
+  return data;
+}
+
+export async function respondToConsumptionSuggestion(
+  householdId: string,
+  suggestionId: string,
+  payload: SuggestionRespondPayload,
+): Promise<SuggestionRespondResponse> {
+  const { data } = await api.post<SuggestionRespondResponse>(
+    `/api/v1/households/${householdId}/consumption/suggestions/${suggestionId}/respond`,
+    payload,
+  );
+  return data;
 }

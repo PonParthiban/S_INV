@@ -2,12 +2,14 @@ from datetime import datetime, timezone
 import math
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_household_membership
+from app.core.config import get_settings
+from app.core.rate_limit import enforce_rate_limit, get_client_ip
 from app.db.session import get_db
 from app.models.enums import NotificationType
 from app.models.notification import Notification
@@ -179,10 +181,21 @@ def mark_all_notifications_read(
 @router.post("/generate", response_model=NotificationGenerateResponse)
 def trigger_notification_generation(
     household_id: uuid.UUID,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> NotificationGenerateResponse:
     require_household_membership(household_id, db, current_user)
+    settings = get_settings()
+    client_ip = get_client_ip(request)
+    enforce_rate_limit(
+        f"notifications:generate:ip:{client_ip}",
+        settings.rate_limit_notifications_generate_per_minute,
+    )
+    enforce_rate_limit(
+        f"notifications:generate:user:{current_user.id}",
+        settings.rate_limit_notifications_generate_per_minute,
+    )
     try:
         result = generate_household_notifications(db, household_id)
     except SQLAlchemyError:

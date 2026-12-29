@@ -10,6 +10,7 @@ import {
   SearchIcon,
   TrashIcon,
 } from "../components/Icons";
+import { ConsumptionIntelligenceSection } from "../components/ConsumptionIntelligenceSection";
 import { RecordConsumptionModal } from "../components/RecordConsumptionModal";
 import { useHouseholds } from "../context/HouseholdContext";
 import { useToast } from "../context/ToastContext";
@@ -51,6 +52,8 @@ export function ConsumptionPage() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [activeTab, setActiveTab] = useState<"history" | "intelligence">("history");
+  const [intelligenceRefresh, setIntelligenceRefresh] = useState(0);
   const [modalOpen, setModalOpen] = useState(false);
   const [deletingRecord, setDeletingRecord] = useState<ConsumptionRecord | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
@@ -127,6 +130,7 @@ export function ConsumptionPage() {
       `Recorded ${formatQuantity(created.quantity_consumed)} ${created.unit} of ${created.item_name}.`,
     );
     setPage(1);
+    setIntelligenceRefresh((prev) => prev + 1);
     await loadConsumption();
   };
 
@@ -212,6 +216,40 @@ export function ConsumptionPage() {
           Record consumption
         </button>
       </header>
+
+      <div className="inline-flex rounded-xl bg-stone-100 p-1">
+        <button
+          type="button"
+          onClick={() => setActiveTab("history")}
+          className={`rounded-lg px-4 py-2 text-sm font-semibold transition ${
+            activeTab === "history"
+              ? "bg-white text-stone-900 shadow-sm"
+              : "text-stone-600 hover:text-stone-900"
+          }`}
+        >
+          History
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("intelligence")}
+          className={`rounded-lg px-4 py-2 text-sm font-semibold transition ${
+            activeTab === "intelligence"
+              ? "bg-white text-stone-900 shadow-sm"
+              : "text-stone-600 hover:text-stone-900"
+          }`}
+        >
+          Intelligence
+        </button>
+      </div>
+
+      {activeTab === "intelligence" ? (
+        <ConsumptionIntelligenceSection
+          householdId={activeHousehold.id}
+          refreshSignal={intelligenceRefresh}
+          onConsumptionChanged={() => void loadConsumption()}
+        />
+      ) : (
+        <>
 
       {/* Summary */}
       {summary && (
@@ -472,6 +510,8 @@ export function ConsumptionPage() {
             </nav>
           )}
         </div>
+      )}
+        </>
       )}
 
       <RecordConsumptionModal

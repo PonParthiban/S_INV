@@ -8,6 +8,7 @@ Engine selection:
   supporting word-level confidence scores. No LLM is required.
 """
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import shutil
 
@@ -18,14 +19,18 @@ import pytesseract
 from pytesseract import Output
 
 from app.core.config import get_settings
+from app.services.document_storage import DocumentValidationError, validate_image_dimensions
 
 _MIN_PDF_TEXT_CHARS = 20
 _MIN_IMAGE_WIDTH = 1200
-_MAX_IMAGE_WIDTH = 3000
 
 
 class OcrEngineUnavailableError(RuntimeError):
     """Raised when Tesseract OCR binary is not installed on the server."""
+
+
+class OcrProcessingTimeoutError(RuntimeError):
+    """Raised when Tesseract OCR exceeds the configured execution timeout."""
 
 
 class AiProviderUnavailableError(RuntimeError):
@@ -41,18 +46,29 @@ class OcrResult:
 
 
 def preprocess_image(image: Image.Image) -> Image.Image:
-    """Apply EXIF rotation correction, grayscale, resize, autocontrast, and denoising."""
+    """Apply dimension checks, EXIF rotation, grayscale, bounded resize, contrast, and denoise."""
+    settings = get_settings()
+    orig_w, orig_h = image.size
+    validate_image_dimensions(orig_w, orig_h)
+
     corrected = ImageOps.exif_transpose(image)
     gray = corrected.convert("L")
 
     width, height = gray.size
+    max_dim = settings.document_max_preprocessed_dimension
     if width > 0 and height > 0:
         if width < _MIN_IMAGE_WIDTH:
-            scale = _MIN_IMAGE_WIDTH / width
-            gray = gray.resize((int(width * scale), int(height * scale)), Image.Resampling.LANCZOS)
-        elif width > _MAX_IMAGE_WIDTH:
-            scale = _MAX_IMAGE_WIDTH / width
-            gray = gray.resize((int(width * scale), int(height * scale)), Image.Resampling.LANCZOS)
+            # Cap scale on BOTH axes so tall narrow images can never explode into gigapixel buffers.
+            scale = min(_MIN_IMAGE_WIDTH / width, max_dim / max(width, height))
+            if scale != 1.0:
+                new_w = max(1, min(max_dim, int(width * scale)))
+                new_h = max(1, min(max_dim, int(height * scale)))
+                gray = gray.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        elif max(width, height) > max_dim:
+            scale = max_dim / max(width, height)
+            new_w = max(1, min(max_dim, int(width * scale)))
+            new_h = max(1, min(max_dim, int(height * scale)))
+            gray = gray.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
     contrasted = ImageOps.autocontrast(gray, cutoff=1)
     denoised = contrasted.filter(ImageFilter.MedianFilter(size=3))
@@ -64,7 +80,7 @@ def _configure_tesseract() -> str:
     if configured:
         if not Path(configured).exists():
             raise OcrEngineUnavailableError(
-                f"Configured TESSERACT_CMD '{configured}' does not exist."
+                "Configured Tesseract OCR binary could not be found on the server."
             )
         pytesseract.pytesseract.tesseract_cmd = configured
         return configured
@@ -87,9 +103,24 @@ def is_tesseract_available() -> bool:
 
 
 def run_tesseract_ocr(image: Image.Image) -> tuple[str, float | None]:
+    settings = get_settings()
     _configure_tesseract()
     processed = preprocess_image(image)
-    data = pytesseract.image_to_data(processed, output_type=Output.DICT, config="--oem 3 --psm 6")
+    timeout = max(1, settings.ocr_timeout_seconds)
+
+    try:
+        data = pytesseract.image_to_data(
+            processed,
+            output_type=Output.DICT,
+            config="--oem 3 --psm 6",
+            timeout=timeout,
+        )
+    except RuntimeError as exc:
+        if "timeout" in str(exc).lower():
+            raise OcrProcessingTimeoutError(
+                "Document OCR timed out. Please try a smaller or clearer image."
+            ) from exc
+        raise
 
     lines_map: dict[tuple[int, int, int], list[str]] = {}
     confidences: list[float] = []
@@ -120,9 +151,28 @@ def run_tesseract_ocr(image: Image.Image) -> tuple[str, float | None]:
 
 
 def extract_text_from_image(path: Path) -> OcrResult:
-    with Image.open(path) as img:
-        text, confidence = run_tesseract_ocr(img)
+    try:
+        with Image.open(path) as img:
+            # Check header metadata BEFORE Pillow decodes pixel data.
+            width, height = img.size
+            validate_image_dimensions(width, height)
+            text, confidence = run_tesseract_ocr(img)
+    except Image.DecompressionBombError as exc:
+        raise DocumentValidationError("Image exceeds safe decompression limits.") from exc
     return OcrResult(text=text, engine="tesseract", confidence=confidence, page_count=1)
+
+
+def compute_safe_pdf_render_scale(width_pt: float, height_pt: float, requested_scale: float = 2.0) -> float:
+    """Clamp PDF rasterization scale to enforce max dimension and pixel budgets."""
+    settings = get_settings()
+    if width_pt <= 0 or height_pt <= 0:
+        raise ValueError("PDF page has invalid dimensions.")
+    if width_pt > settings.pdf_max_page_dimension_pt or height_pt > settings.pdf_max_page_dimension_pt:
+        raise ValueError("PDF page dimensions exceed the maximum allowed size.")
+
+    dim_limit_scale = settings.pdf_max_render_dimension / max(width_pt, height_pt)
+    pixel_limit_scale = math.sqrt(settings.pdf_max_render_pixels / (width_pt * height_pt))
+    return max(0.1, min(requested_scale, dim_limit_scale, pixel_limit_scale))
 
 
 def render_pdf_pages(path: Path, page_indices: list[int], scale: float = 2.0) -> list[Image.Image]:
@@ -131,16 +181,24 @@ def render_pdf_pages(path: Path, page_indices: list[int], scale: float = 2.0) ->
     try:
         for index in page_indices:
             page = pdf[index]
-            bitmap = page.render(scale=scale)
-            rendered.append(bitmap.to_pil())
-            page.close()
+            try:
+                width_pt, height_pt = page.get_size()
+                safe_scale = compute_safe_pdf_render_scale(width_pt, height_pt, requested_scale=scale)
+                bitmap = page.render(scale=safe_scale)
+                rendered.append(bitmap.to_pil())
+            finally:
+                page.close()
     finally:
         pdf.close()
     return rendered
 
 
 def extract_text_from_pdf(path: Path, max_pages: int) -> OcrResult:
+    settings = get_settings()
     reader = PdfReader(str(path))
+    if reader.is_encrypted:
+        raise DocumentValidationError("Encrypted PDF documents are not supported.")
+
     page_count = len(reader.pages)
     if page_count > max_pages:
         raise ValueError(f"PDF exceeds maximum allowed pages ({max_pages}).")
@@ -149,6 +207,9 @@ def extract_text_from_pdf(path: Path, max_pages: int) -> OcrResult:
     ocr_needed_indices: list[int] = []
 
     for index, page in enumerate(reader.pages):
+        box = page.mediabox
+        if float(box.width) > settings.pdf_max_page_dimension_pt or float(box.height) > settings.pdf_max_page_dimension_pt:
+            raise ValueError(f"PDF page {index + 1} dimensions exceed the maximum allowed size.")
         extracted = (page.extract_text() or "").strip()
         if len("".join(extracted.split())) >= _MIN_PDF_TEXT_CHARS:
             page_texts.append(extracted)
@@ -200,9 +261,8 @@ def check_optional_ai_provider() -> None:
         return
     if not settings.ai_extraction_api_key.strip():
         raise AiProviderUnavailableError(
-            f"AI extraction provider '{provider}' is configured, but AI_EXTRACTION_API_KEY is not set."
+            "Optional AI extraction provider is configured without an API key."
         )
     raise AiProviderUnavailableError(
-        f"Optional AI extraction provider '{provider}' is not enabled in this build. "
-        "Clear AI_EXTRACTION_PROVIDER to use the built-in OCR parser."
+        "Optional AI extraction provider is not enabled in this build."
     )

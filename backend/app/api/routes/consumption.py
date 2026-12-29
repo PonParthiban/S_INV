@@ -10,19 +10,45 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_household_membership
 from app.db.session import get_db
+from app.models.consumption_intelligence import ConsumptionPrediction, ConsumptionSuggestion
 from app.models.consumption_record import ConsumptionRecord
-from app.models.enums import ItemCategory, ItemUnit
+from app.models.enums import (
+    ConsumptionTrend,
+    ItemCategory,
+    ItemUnit,
+    PredictionConfidence,
+    SuggestionStatus,
+)
 from app.models.inventory_item import InventoryItem
 from app.models.user import User
 from app.schemas.consumption import (
+    AnalyticsPeriod,
+    ConsumptionAnalyticsResponse,
     ConsumptionCreateRequest,
     ConsumptionListResponse,
+    ConsumptionPredictionsResponse,
     ConsumptionRecordResponse,
     ConsumptionSortBy,
+    ConsumptionSuggestionResponse,
     ConsumptionSummaryResponse,
+    ItemIntelligenceResponse,
+    PredictionAccuracySummary,
+    PredictionHistoryRecordResponse,
+    PredictionHistoryResponse,
+    SuggestionAction,
+    SuggestionRespondRequest,
+    SuggestionRespondResponse,
     TopConsumedItem,
 )
 from app.schemas.inventory import SortOrder
+from app.services.consumption_intelligence import (
+    ItemForecastResult,
+    compute_prediction_accuracy,
+    evaluate_predictions_for_consumption,
+    generate_household_predictions,
+    generate_suggestions_for_household,
+    get_household_analytics,
+)
 
 router = APIRouter(
     prefix="/api/v1/households/{household_id}/consumption",
@@ -46,6 +72,7 @@ def _to_response(record: ConsumptionRecord) -> ConsumptionRecordResponse:
         id=record.id,
         household_id=record.household_id,
         inventory_item_id=record.inventory_item_id,
+        recorded_by=record.recorded_by,
         item_name=record.item_name,
         category=ItemCategory(record.category),
         quantity_consumed=record.quantity_consumed,
@@ -53,6 +80,61 @@ def _to_response(record: ConsumptionRecord) -> ConsumptionRecordResponse:
         consumed_at=record.consumed_at,
         notes=record.notes,
         created_at=record.created_at,
+    )
+
+
+def _to_intelligence_response(result: ItemForecastResult) -> ItemIntelligenceResponse:
+    return ItemIntelligenceResponse(
+        inventory_item_id=result.inventory_item_id,
+        item_name=result.item_name,
+        category=result.category,
+        unit=result.unit,
+        records_used=result.records_used,
+        unique_days=result.unique_days,
+        span_days=result.span_days,
+        total_consumed=result.total_consumed,
+        last_consumed_at=result.last_consumed_at,
+        avg_interval_days=result.avg_interval_days,
+        frequency_per_week=result.frequency_per_week,
+        moving_avg_daily=result.moving_avg_daily,
+        weighted_avg_daily=result.weighted_avg_daily,
+        avg_daily_consumption=result.avg_daily_consumption,
+        avg_weekly_consumption=result.avg_weekly_consumption,
+        predicted_daily_quantity=result.predicted_daily_quantity,
+        predicted_weekly_quantity=result.predicted_weekly_quantity,
+        weekday_factor=result.weekday_factor,
+        coefficient_of_variation=result.coefficient_of_variation,
+        trend_direction=result.trend_direction,
+        trend_change_pct=result.trend_change_pct,
+        behavior_shift_detected=result.behavior_shift_detected,
+        confidence=result.confidence,
+        confidence_reason=result.confidence_reason,
+        current_stock=result.current_stock,
+        estimated_days_remaining=result.estimated_days_remaining,
+        pattern_label=result.pattern_label,
+    )
+
+
+def _to_suggestion_response(suggestion: ConsumptionSuggestion) -> ConsumptionSuggestionResponse:
+    return ConsumptionSuggestionResponse(
+        id=suggestion.id,
+        household_id=suggestion.household_id,
+        inventory_item_id=suggestion.inventory_item_id,
+        prediction_id=suggestion.prediction_id,
+        consumption_record_id=suggestion.consumption_record_id,
+        responded_by=suggestion.responded_by,
+        item_name=suggestion.item_name,
+        category=ItemCategory(suggestion.category),
+        unit=ItemUnit(suggestion.unit),
+        suggested_quantity=suggestion.suggested_quantity,
+        confirmed_quantity=suggestion.confirmed_quantity,
+        suggestion_date=suggestion.suggestion_date,
+        status=SuggestionStatus(suggestion.status),
+        confidence=PredictionConfidence(suggestion.confidence),
+        message=suggestion.message,
+        responded_at=suggestion.responded_at,
+        created_at=suggestion.created_at,
+        updated_at=suggestion.updated_at,
     )
 
 
@@ -157,6 +239,7 @@ def record_consumption(
         record = ConsumptionRecord(
             household_id=household_id,
             inventory_item_id=item.id,
+            recorded_by=current_user.id,
             item_name=item.name,
             category=item.category,
             quantity_consumed=payload.quantity_consumed,
@@ -165,6 +248,15 @@ def record_consumption(
             notes=payload.notes,
         )
         db.add(record)
+        evaluate_predictions_for_consumption(
+            db,
+            household_id=household_id,
+            inventory_item_id=item.id,
+            actual_quantity=payload.quantity_consumed,
+            actual_unit=item.unit,
+            consumed_at=consumed_at,
+            user_corrected=False,
+        )
         db.commit()
     except HTTPException:
         raise
@@ -300,6 +392,317 @@ def get_consumption_summary(
         quantity_by_unit=quantity_by_unit,
         category_counts=category_counts,
         top_items=top_items,
+    )
+
+
+# Static intelligence routes registered before /{record_id} so they never parse as UUIDs.
+@router.get("/analytics", response_model=ConsumptionAnalyticsResponse)
+def get_consumption_analytics_endpoint(
+    household_id: uuid.UUID,
+    period: AnalyticsPeriod = Query(default=AnalyticsPeriod.WEEKLY),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ConsumptionAnalyticsResponse:
+    require_household_membership(household_id, db, current_user)
+    analytics = get_household_analytics(db, household_id, period=period.value)
+    return ConsumptionAnalyticsResponse(
+        period=period,
+        window_days=analytics["window_days"],
+        as_of_date=analytics["as_of_date"],
+        total_records=analytics["total_records"],
+        tracked_items_count=analytics["tracked_items_count"],
+        behavior_shifts_count=analytics["behavior_shifts_count"],
+        items=[_to_intelligence_response(item) for item in analytics["items"]],
+    )
+
+
+@router.get("/predictions", response_model=ConsumptionPredictionsResponse)
+def get_consumption_predictions_endpoint(
+    household_id: uuid.UUID,
+    refresh: bool = Query(default=True),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ConsumptionPredictionsResponse:
+    require_household_membership(household_id, db, current_user)
+    today = datetime.now(timezone.utc).date()
+    forecasts = generate_household_predictions(
+        db,
+        household_id=household_id,
+        persist=refresh,
+        as_of_date=today,
+    )
+    return ConsumptionPredictionsResponse(
+        as_of_date=today,
+        items=[_to_intelligence_response(item) for item in forecasts],
+    )
+
+
+@router.get("/predictions/history", response_model=PredictionHistoryResponse)
+def get_prediction_history_endpoint(
+    household_id: uuid.UUID,
+    inventory_item_id: uuid.UUID | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> PredictionHistoryResponse:
+    require_household_membership(household_id, db, current_user)
+    filters = [ConsumptionPrediction.household_id == household_id]
+    if inventory_item_id is not None:
+        filters.append(ConsumptionPrediction.inventory_item_id == inventory_item_id)
+
+    rows = list(
+        db.scalars(
+            select(ConsumptionPrediction)
+            .where(*filters)
+            .order_by(ConsumptionPrediction.prediction_date.desc(), ConsumptionPrediction.created_at.desc())
+            .limit(limit)
+        ).all()
+    )
+    accuracy = compute_prediction_accuracy(rows)
+    return PredictionHistoryResponse(
+        items=[
+            PredictionHistoryRecordResponse(
+                id=row.id,
+                inventory_item_id=row.inventory_item_id,
+                item_name=row.item_name,
+                category=ItemCategory(row.category),
+                unit=ItemUnit(row.unit),
+                prediction_date=row.prediction_date,
+                window_days=row.window_days,
+                records_used=row.records_used,
+                predicted_daily_quantity=row.predicted_daily_quantity,
+                predicted_weekly_quantity=row.predicted_weekly_quantity,
+                moving_avg_daily=row.moving_avg_daily,
+                weighted_avg_daily=row.weighted_avg_daily,
+                trend_direction=ConsumptionTrend(row.trend_direction),
+                trend_change_pct=row.trend_change_pct,
+                behavior_shift_detected=row.behavior_shift_detected,
+                confidence=PredictionConfidence(row.confidence),
+                confidence_reason=row.confidence_reason,
+                estimated_days_remaining=row.estimated_days_remaining,
+                actual_quantity=row.actual_quantity,
+                error_amount=row.error_amount,
+                user_corrected=row.user_corrected,
+                evaluated_at=row.evaluated_at,
+                created_at=row.created_at,
+            )
+            for row in rows
+        ],
+        accuracy=PredictionAccuracySummary(**accuracy),
+    )
+
+
+@router.get("/suggestions", response_model=list[ConsumptionSuggestionResponse])
+def list_consumption_suggestions_endpoint(
+    household_id: uuid.UUID,
+    status_filter: SuggestionStatus | None = Query(default=None, alias="status"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[ConsumptionSuggestionResponse]:
+    require_household_membership(household_id, db, current_user)
+    filters = [ConsumptionSuggestion.household_id == household_id]
+    if status_filter is not None:
+        filters.append(ConsumptionSuggestion.status == status_filter.value)
+
+    rows = db.scalars(
+        select(ConsumptionSuggestion)
+        .where(*filters)
+        .order_by(ConsumptionSuggestion.suggestion_date.desc(), ConsumptionSuggestion.created_at.desc())
+        .limit(100)
+    ).all()
+    return [_to_suggestion_response(row) for row in rows]
+
+
+@router.post("/suggestions/generate", response_model=list[ConsumptionSuggestionResponse])
+def generate_consumption_suggestions_endpoint(
+    household_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[ConsumptionSuggestionResponse]:
+    require_household_membership(household_id, db, current_user)
+    created = generate_suggestions_for_household(db, household_id)
+    return [_to_suggestion_response(row) for row in created]
+
+
+@router.post("/suggestions/{suggestion_id}/respond", response_model=SuggestionRespondResponse)
+def respond_to_suggestion_endpoint(
+    household_id: uuid.UUID,
+    suggestion_id: uuid.UUID,
+    payload: SuggestionRespondRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SuggestionRespondResponse:
+    require_household_membership(household_id, db, current_user)
+
+    suggestion = db.scalar(
+        select(ConsumptionSuggestion)
+        .where(
+            ConsumptionSuggestion.id == suggestion_id,
+            ConsumptionSuggestion.household_id == household_id,
+        )
+        .with_for_update()
+    )
+    if suggestion is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Consumption suggestion not found",
+        )
+    if suggestion.status != SuggestionStatus.PENDING.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This suggestion has already been resolved.",
+        )
+
+    now = datetime.now(timezone.utc)
+    if payload.action in (SuggestionAction.REJECT, SuggestionAction.IGNORE):
+        suggestion.status = (
+            SuggestionStatus.REJECTED.value
+            if payload.action == SuggestionAction.REJECT
+            else SuggestionStatus.IGNORED.value
+        )
+        suggestion.responded_by = current_user.id
+        suggestion.responded_at = now
+        try:
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+            raise
+        db.refresh(suggestion)
+        return SuggestionRespondResponse(
+            suggestion=_to_suggestion_response(suggestion),
+            consumption_record=None,
+        )
+
+    # CONFIRM or EDIT: atomically deduct stock and create a ConsumptionRecord.
+    if suggestion.inventory_item_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Associated inventory item no longer exists.",
+        )
+
+    if payload.action == SuggestionAction.EDIT:
+        if payload.quantity_consumed is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="quantity_consumed is required when editing a suggestion.",
+            )
+        final_qty = payload.quantity_consumed
+        user_corrected = final_qty != suggestion.suggested_quantity
+        next_status = SuggestionStatus.EDITED.value
+    else:
+        final_qty = suggestion.suggested_quantity
+        user_corrected = False
+        next_status = SuggestionStatus.CONFIRMED.value
+
+    decrement_stmt = (
+        update(InventoryItem)
+        .where(
+            InventoryItem.id == suggestion.inventory_item_id,
+            InventoryItem.household_id == household_id,
+            InventoryItem.unit == suggestion.unit,
+            InventoryItem.quantity >= final_qty,
+        )
+        .values(
+            quantity=InventoryItem.quantity - final_qty,
+            updated_at=func.now(),
+        )
+    )
+
+    try:
+        result = db.execute(decrement_stmt)
+        if result.rowcount == 0:
+            db.rollback()
+            existing_item = db.scalar(
+                select(InventoryItem).where(
+                    InventoryItem.id == suggestion.inventory_item_id,
+                    InventoryItem.household_id == household_id,
+                )
+            )
+            if existing_item is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Inventory item not found",
+                )
+            if existing_item.unit != suggestion.unit:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Inventory unit changed from '{suggestion.unit}' to '{existing_item.unit}'. "
+                        "Reject or ignore this suggestion and record consumption manually."
+                    ),
+                )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Insufficient stock available to confirm this suggestion.",
+            )
+
+        item = db.scalar(
+            select(InventoryItem).where(
+                InventoryItem.id == suggestion.inventory_item_id,
+                InventoryItem.household_id == household_id,
+            )
+        )
+        if item is None:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Inventory item not found",
+            )
+
+        consumed_at = payload.consumed_at
+        if consumed_at is None:
+            consumed_at = now
+        elif consumed_at.tzinfo is None:
+            consumed_at = consumed_at.replace(tzinfo=timezone.utc)
+
+        record = ConsumptionRecord(
+            household_id=household_id,
+            inventory_item_id=item.id,
+            recorded_by=current_user.id,
+            item_name=item.name,
+            category=item.category,
+            quantity_consumed=final_qty,
+            unit=item.unit,
+            consumed_at=consumed_at,
+            notes=payload.notes,
+        )
+        db.add(record)
+        db.flush()
+
+        suggestion.status = next_status
+        suggestion.confirmed_quantity = final_qty
+        suggestion.consumption_record_id = record.id
+        suggestion.responded_by = current_user.id
+        suggestion.responded_at = now
+
+        evaluate_predictions_for_consumption(
+            db,
+            household_id=household_id,
+            inventory_item_id=item.id,
+            actual_quantity=final_qty,
+            actual_unit=item.unit,
+            consumed_at=consumed_at,
+            user_corrected=user_corrected,
+            prediction_id=suggestion.prediction_id,
+        )
+        db.commit()
+    except HTTPException:
+        raise
+    except (IntegrityError, DataError):
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid consumption suggestion confirmation.",
+        )
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+
+    db.refresh(suggestion)
+    db.refresh(record)
+    return SuggestionRespondResponse(
+        suggestion=_to_suggestion_response(suggestion),
+        consumption_record=_to_response(record),
     )
 
 

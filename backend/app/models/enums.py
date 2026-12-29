@@ -45,9 +45,34 @@ class DocumentProcessingStatus(str, Enum):
     FAILED = "FAILED"
 
 
+class PredictionConfidence(str, Enum):
+    HIGH = "HIGH"
+    MEDIUM = "MEDIUM"
+    LOW = "LOW"
+    INSUFFICIENT_DATA = "INSUFFICIENT_DATA"
+
+
+class ConsumptionTrend(str, Enum):
+    INCREASING = "INCREASING"
+    DECREASING = "DECREASING"
+    STABLE = "STABLE"
+    INSUFFICIENT_DATA = "INSUFFICIENT_DATA"
+
+
+class SuggestionStatus(str, Enum):
+    PENDING = "PENDING"
+    CONFIRMED = "CONFIRMED"
+    EDITED = "EDITED"
+    REJECTED = "REJECTED"
+    IGNORED = "IGNORED"
+
+
 ALLOWED_ROLES: tuple[str, ...] = tuple(role.value for role in HouseholdRole)
 ALLOWED_CATEGORIES: tuple[str, ...] = tuple(category.value for category in ItemCategory)
 ALLOWED_UNITS: tuple[str, ...] = tuple(unit.value for unit in ItemUnit)
 ALLOWED_NOTIFICATION_TYPES: tuple[str, ...] = tuple(t.value for t in NotificationType)
 ALLOWED_DOCUMENT_TYPES: tuple[str, ...] = tuple(t.value for t in DocumentType)
 ALLOWED_PROCESSING_STATUSES: tuple[str, ...] = tuple(s.value for s in DocumentProcessingStatus)
+ALLOWED_PREDICTION_CONFIDENCES: tuple[str, ...] = tuple(c.value for c in PredictionConfidence)
+ALLOWED_CONSUMPTION_TRENDS: tuple[str, ...] = tuple(t.value for t in ConsumptionTrend)
+ALLOWED_SUGGESTION_STATUSES: tuple[str, ...] = tuple(s.value for s in SuggestionStatus)

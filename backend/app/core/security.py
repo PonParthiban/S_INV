@@ -5,16 +5,14 @@ from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 import jwt
 
-from app.core.config import get_settings
+from app.core.config import get_settings, validate_secret_key
 
 _password_hasher = PasswordHasher()
 
 
 def _get_signing_key() -> str:
-    secret_key = get_settings().secret_key
-    if not secret_key:
-        raise RuntimeError("SECRET_KEY environment variable must be configured")
-    return secret_key
+    settings = get_settings()
+    return validate_secret_key(settings.secret_key, settings.app_env)
 
 
 def hash_password(password: str) -> str:

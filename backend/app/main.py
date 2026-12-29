@@ -12,12 +12,13 @@ from app.api.routes import (
     shopping_list,
     users,
 )
-from app.core.config import get_settings
+from app.core.config import get_settings, validate_runtime_settings
 from app.db.session import check_database_health
 
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    validate_runtime_settings(settings)
 
     app = FastAPI(
         title=settings.app_name,

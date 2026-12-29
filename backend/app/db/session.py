@@ -41,6 +41,8 @@ def get_engine() -> Engine:
     global _engine
     if _engine is None:
         settings = get_settings()
+        if not settings.database_url.strip():
+            raise RuntimeError("DATABASE_URL environment variable must be configured")
         _engine = create_engine(settings.database_url, **build_engine_kwargs(settings))
         if settings.database_url.startswith("sqlite"):
             _enable_sqlite_foreign_keys(_engine)

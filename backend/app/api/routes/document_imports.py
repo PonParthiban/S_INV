@@ -1,13 +1,16 @@
 from datetime import datetime, timezone
+import logging
 import math
 import uuid
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_household_membership
+from app.core.config import get_settings
+from app.core.rate_limit import enforce_rate_limit, get_client_ip
 from app.db.session import get_db
 from app.models.document_import import DocumentImport, ReceiptPrice
 from app.models.enums import DocumentProcessingStatus, DocumentType
@@ -28,19 +31,22 @@ from app.schemas.document_import import (
 )
 from app.services.document_extraction import classify_document, extract_structured_data
 from app.services.document_storage import (
+    DocumentSizeLimitError,
     DocumentValidationError,
     delete_document_file,
     resolve_stored_path,
     sanitize_original_filename,
-    save_document_file,
-    validate_document_bytes,
+    stream_upload_to_disk,
 )
 from app.services.ocr_service import (
     AiProviderUnavailableError,
     OcrEngineUnavailableError,
+    OcrProcessingTimeoutError,
     check_optional_ai_provider,
     extract_document_text,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/api/v1/households/{household_id}/document-imports",
@@ -96,28 +102,40 @@ def _get_doc_or_404(
 @router.post("/upload", response_model=DocumentImportResponse, status_code=status.HTTP_201_CREATED)
 async def upload_document(
     household_id: uuid.UUID,
+    request: Request,
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> DocumentImportResponse:
     require_household_membership(household_id, db, current_user)
+    settings = get_settings()
+    client_ip = get_client_ip(request)
+    enforce_rate_limit(f"upload:ip:{client_ip}", settings.rate_limit_upload_per_minute)
+    enforce_rate_limit(f"upload:user:{current_user.id}", settings.rate_limit_upload_per_minute)
 
     safe_original_name = sanitize_original_filename(file.filename)
-    raw_bytes = await file.read()
+    stored_filename: str | None = None
 
     try:
-        ext, canonical_mime, file_size, page_count = validate_document_bytes(
-            safe_original_name,
-            file.content_type,
-            raw_bytes,
-        )
-    except DocumentValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=str(exc),
-        )
+        try:
+            _, canonical_mime, file_size, page_count, stored_filename = await stream_upload_to_disk(
+                household_id=household_id,
+                filename=safe_original_name,
+                upload_file=file,
+            )
+        except DocumentSizeLimitError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=str(exc),
+            )
+        except DocumentValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            )
+    finally:
+        await file.close()
 
-    stored_filename, _ = save_document_file(household_id, ext, raw_bytes)
     doc = DocumentImport(
         household_id=household_id,
         uploaded_by=current_user.id,
@@ -134,7 +152,8 @@ async def upload_document(
         db.commit()
     except SQLAlchemyError:
         db.rollback()
-        delete_document_file(household_id, stored_filename)
+        if stored_filename:
+            delete_document_file(household_id, stored_filename)
         raise
 
     db.refresh(doc)
@@ -196,10 +215,16 @@ def get_document_import(
 def process_document_import(
     household_id: uuid.UUID,
     document_id: uuid.UUID,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> DocumentImportResponse:
     require_household_membership(household_id, db, current_user)
+    settings = get_settings()
+    client_ip = get_client_ip(request)
+    enforce_rate_limit(f"process:ip:{client_ip}", settings.rate_limit_process_per_minute)
+    enforce_rate_limit(f"process:user:{current_user.id}", settings.rate_limit_process_per_minute)
+
     doc = _get_doc_or_404(db, household_id, document_id)
 
     if doc.is_applied:
@@ -230,10 +255,32 @@ def process_document_import(
         doc.extracted_data = extracted.model_dump(mode="json")
         doc.processing_status = DocumentProcessingStatus.COMPLETED.value
         doc.error_message = None
-    except (OcrEngineUnavailableError, AiProviderUnavailableError, FileNotFoundError, ValueError) as exc:
+    except OcrProcessingTimeoutError:
+        logger.warning("OCR timed out for document_id=%s household_id=%s", document_id, household_id)
+        doc.processing_status = DocumentProcessingStatus.FAILED.value
+        doc.error_message = "Document OCR timed out. Please try a smaller or clearer image."
+    except OcrEngineUnavailableError:
+        logger.warning("OCR engine unavailable for document_id=%s", document_id)
+        doc.processing_status = DocumentProcessingStatus.FAILED.value
+        doc.error_message = "OCR service is currently unavailable on the server."
+    except AiProviderUnavailableError:
+        logger.warning("Optional AI provider unavailable for document_id=%s", document_id)
+        doc.processing_status = DocumentProcessingStatus.FAILED.value
+        doc.error_message = "Optional AI extraction provider is not configured or unavailable."
+    except DocumentValidationError as exc:
+        logger.warning("Document validation failed during processing document_id=%s", document_id)
         doc.processing_status = DocumentProcessingStatus.FAILED.value
         doc.error_message = str(exc)
+    except FileNotFoundError:
+        logger.warning("Stored file missing for document_id=%s household_id=%s", document_id, household_id)
+        doc.processing_status = DocumentProcessingStatus.FAILED.value
+        doc.error_message = "Stored document file could not be found."
+    except ValueError:
+        logger.warning("Invalid document content during processing document_id=%s", document_id)
+        doc.processing_status = DocumentProcessingStatus.FAILED.value
+        doc.error_message = "Document could not be processed due to invalid content or dimensions."
     except Exception:
+        logger.exception("Unexpected error while processing document_id=%s", document_id)
         doc.processing_status = DocumentProcessingStatus.FAILED.value
         doc.error_message = "Unexpected error while processing document."
 

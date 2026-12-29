@@ -398,7 +398,7 @@ def test_upload_validation_limits_and_file_cleanup(client: TestClient, storage_d
         files={"file": ("huge.png", b"\x89PNG\r\n\x1a\n" + b"0" * (1024 * 1024 + 10), "image/png")},
         headers=headers,
     )
-    assert oversized.status_code == 422
+    assert oversized.status_code == 413
 
     # Confirm stored file exists on disk and is removed upon DELETE
     with get_session_factory()() as db:
@@ -751,7 +751,7 @@ def test_failed_processing_optional_ai_and_household_isolation(
     get_settings.cache_clear()
     ai_fail = client.post(f"{base1}/{doc_id}/process", headers=h1_headers).json()
     assert ai_fail["processing_status"] == "FAILED"
-    assert "AI_EXTRACTION_API_KEY" in (ai_fail["error_message"] or "")
+    assert "ai extraction provider" in (ai_fail["error_message"] or "").lower()
     monkeypatch.setenv("AI_EXTRACTION_PROVIDER", "")
     get_settings.cache_clear()
 
@@ -762,7 +762,7 @@ def test_failed_processing_optional_ai_and_household_isolation(
     monkeypatch.setattr("app.api.routes.document_imports.extract_document_text", _raise_missing)
     ocr_fail = client.post(f"{base1}/{doc_id}/process", headers=h1_headers).json()
     assert ocr_fail["processing_status"] == "FAILED"
-    assert "Tesseract" in (ocr_fail["error_message"] or "")
+    assert "ocr service is currently unavailable" in (ocr_fail["error_message"] or "").lower()
 
     # Failed document cannot be confirmed
     assert (
