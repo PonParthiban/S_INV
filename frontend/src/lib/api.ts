@@ -1,7 +1,7 @@
 import axios, { AxiosError } from "axios";
 
-const TOKEN_STORAGE_KEY = "smart_pantry_token";
-const HOUSEHOLD_STORAGE_KEY = "smart_pantry_active_household";
+export const TOKEN_STORAGE_KEY = "smart_pantry_token";
+export const HOUSEHOLD_STORAGE_KEY = "smart_pantry_active_household";
 
 const baseURL = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
 

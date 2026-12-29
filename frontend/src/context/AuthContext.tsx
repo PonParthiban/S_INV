@@ -1,7 +1,13 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
-import { getStoredToken, setStoredToken, setUnauthorizedHandler } from "../lib/api";
+import {
+  TOKEN_STORAGE_KEY,
+  getStoredToken,
+  setStoredHouseholdId,
+  setStoredToken,
+  setUnauthorizedHandler,
+} from "../lib/api";
 import { fetchCurrentUser, loginUser, registerUser } from "../services/authService";
 import type { User } from "../types/api";
 
@@ -19,55 +25,95 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(() => Boolean(getStoredToken()));
+  const syncRequestRef = useRef(0);
+
+  const clearSession = useCallback(() => {
+    syncRequestRef.current += 1;
+    setStoredToken(null);
+    setStoredHouseholdId(null);
+    setUser(null);
+  }, []);
 
   const logout = useCallback(() => {
-    setStoredToken(null);
-    setUser(null);
+    clearSession();
+  }, [clearSession]);
+
+  const syncUserFromStorage = useCallback(() => {
+    const requestId = ++syncRequestRef.current;
+    const token = getStoredToken();
+    if (!token) {
+      setStoredHouseholdId(null);
+      setUser(null);
+      setIsLoading(false);
+      return;
+    }
+
+    setIsLoading(true);
+    fetchCurrentUser()
+      .then((profile) => {
+        if (syncRequestRef.current !== requestId) return;
+        setUser((prev) => {
+          if (prev && prev.id !== profile.id) {
+            setStoredHouseholdId(null);
+          }
+          return profile;
+        });
+      })
+      .catch(() => {
+        if (syncRequestRef.current !== requestId) return;
+        setStoredToken(null);
+        setStoredHouseholdId(null);
+        setUser(null);
+      })
+      .finally(() => {
+        if (syncRequestRef.current !== requestId) return;
+        setIsLoading(false);
+      });
   }, []);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      syncRequestRef.current += 1;
+      setStoredHouseholdId(null);
       setUser(null);
     });
     return () => setUnauthorizedHandler(null);
   }, []);
 
   useEffect(() => {
-    const token = getStoredToken();
-    if (!token) {
-      setIsLoading(false);
-      return;
-    }
+    syncUserFromStorage();
+  }, [syncUserFromStorage]);
 
-    let cancelled = false;
-    fetchCurrentUser()
-      .then((profile) => {
-        if (!cancelled) setUser(profile);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setStoredToken(null);
-          setUser(null);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setIsLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
+  useEffect(() => {
+    const handleStorageChange = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== TOKEN_STORAGE_KEY) return;
+      if (event.key === TOKEN_STORAGE_KEY && event.newValue === event.oldValue) return;
+      // Clear stale user/household immediately so UI cannot submit requests with a different tab's token.
+      setStoredHouseholdId(null);
+      setUser(null);
+      syncUserFromStorage();
     };
-  }, []);
+
+    window.addEventListener("storage", handleStorageChange);
+    return () => window.removeEventListener("storage", handleStorageChange);
+  }, [syncUserFromStorage]);
 
   const login = useCallback(async (email: string, password: string) => {
+    const requestId = ++syncRequestRef.current;
     const tokenResponse = await loginUser({ email, password });
+    setStoredHouseholdId(null);
     setStoredToken(tokenResponse.access_token);
     try {
       const profile = await fetchCurrentUser();
-      setUser(profile);
+      if (syncRequestRef.current === requestId) {
+        setUser(profile);
+      }
     } catch (error) {
-      setStoredToken(null);
-      setUser(null);
+      if (syncRequestRef.current === requestId) {
+        setStoredToken(null);
+        setStoredHouseholdId(null);
+        setUser(null);
+      }
       throw error;
     }
   }, []);

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 
 import {
@@ -22,11 +22,13 @@ interface HouseholdContextValue {
 const HouseholdContext = createContext<HouseholdContextValue | null>(null);
 
 export function HouseholdProvider({ children }: { children: ReactNode }) {
-  const { isAuthenticated, isLoading: authLoading } = useAuth();
+  const { user, isLoading: authLoading } = useAuth();
+  const userId = user?.id ?? null;
   const [households, setHouseholds] = useState<Household[]>([]);
-  const [activeId, setActiveId] = useState<string | null>(() => getStoredHouseholdId());
+  const [activeId, setActiveId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
 
   const selectValidHousehold = useCallback((list: Household[], preferredId?: string | null) => {
     if (list.length === 0) {
@@ -41,18 +43,23 @@ export function HouseholdProvider({ children }: { children: ReactNode }) {
 
   const refreshHouseholds = useCallback(
     async (preferredId?: string): Promise<Household[]> => {
+      const requestId = ++requestSeqRef.current;
       setIsLoading(true);
       setError(null);
       try {
         const list = await listHouseholds();
+        if (requestSeqRef.current !== requestId) return [];
         setHouseholds(list);
         selectValidHousehold(list, preferredId ?? getStoredHouseholdId());
         return list;
       } catch (err) {
+        if (requestSeqRef.current !== requestId) return [];
         setError(getApiErrorMessage(err, "Unable to load households."));
         return [];
       } finally {
-        setIsLoading(false);
+        if (requestSeqRef.current === requestId) {
+          setIsLoading(false);
+        }
       }
     },
     [selectValidHousehold],
@@ -60,14 +67,17 @@ export function HouseholdProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (authLoading) return;
-    if (!isAuthenticated) {
-      setHouseholds([]);
-      setActiveId(null);
-      setError(null);
+    requestSeqRef.current += 1;
+    setHouseholds([]);
+    setActiveId(null);
+    setError(null);
+    if (!userId) {
+      setStoredHouseholdId(null);
+      setIsLoading(false);
       return;
     }
     void refreshHouseholds();
-  }, [authLoading, isAuthenticated, refreshHouseholds]);
+  }, [authLoading, userId, refreshHouseholds]);
 
   const setActiveHouseholdId = useCallback((id: string) => {
     setActiveId(id);

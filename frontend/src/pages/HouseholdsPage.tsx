@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -35,6 +35,7 @@ export function HouseholdsPage() {
   const [members, setMembers] = useState<HouseholdMember[]>([]);
   const [membersLoading, setMembersLoading] = useState(false);
   const [membersError, setMembersError] = useState<string | null>(null);
+  const membersRequestRef = useRef(0);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState("");
@@ -62,22 +63,32 @@ export function HouseholdsPage() {
     setRenameValue(activeHousehold?.name ?? "");
     setInviteEmail("");
     setInviteError(null);
+    setMembers([]);
+    setMembersError(null);
   }, [activeHousehold?.id, activeHousehold?.name]);
 
   const loadMembers = useCallback(async () => {
+    const requestId = ++membersRequestRef.current;
     if (!activeHousehold) {
       setMembers([]);
+      setMembersError(null);
+      setMembersLoading(false);
       return;
     }
     setMembersLoading(true);
     setMembersError(null);
     try {
       const list = await listHouseholdMembers(activeHousehold.id);
+      if (membersRequestRef.current !== requestId) return;
       setMembers(list);
     } catch (err) {
+      if (membersRequestRef.current !== requestId) return;
+      setMembers([]);
       setMembersError(getApiErrorMessage(err, "Unable to load household members."));
     } finally {
-      setMembersLoading(false);
+      if (membersRequestRef.current === requestId) {
+        setMembersLoading(false);
+      }
     }
   }, [activeHousehold]);
 
