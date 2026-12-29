@@ -1,0 +1,246 @@
+import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
+
+import { EmptyState, ErrorBanner, LoadingSpinner } from "../components/EmptyState";
+import { HouseholdsIcon, InventoryIcon, PlusIcon } from "../components/Icons";
+import { StockBadge } from "../components/StockBadge";
+import { useHouseholds } from "../context/HouseholdContext";
+import { getApiErrorMessage } from "../lib/api";
+import { CATEGORY_BAR_COLORS, formatQuantity, formatRelativeTime } from "../lib/format";
+import { getInventorySummary } from "../services/inventoryService";
+import { CATEGORIES } from "../types/api";
+import type { InventorySummary } from "../types/api";
+
+export function DashboardPage() {
+  const { activeHousehold, isLoading: householdLoading, error: householdError, refreshHouseholds } =
+    useHouseholds();
+  const [summary, setSummary] = useState<InventorySummary | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadSummary = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!activeHousehold) {
+        setSummary(null);
+        return;
+      }
+      setIsLoading(true);
+      setError(null);
+      try {
+        const data = await getInventorySummary(activeHousehold.id, signal);
+        setSummary(data);
+      } catch (err) {
+        if (signal?.aborted) return;
+        setError(getApiErrorMessage(err, "Unable to load dashboard summary."));
+      } finally {
+        if (!signal?.aborted) setIsLoading(false);
+      }
+    },
+    [activeHousehold],
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadSummary(controller.signal);
+    return () => controller.abort();
+  }, [loadSummary]);
+
+  if (householdLoading) {
+    return <LoadingSpinner label="Loading households…" />;
+  }
+
+  if (householdError) {
+    return <ErrorBanner message={householdError} onRetry={() => void refreshHouseholds()} />;
+  }
+
+  if (!activeHousehold) {
+    return (
+      <div className="space-y-6">
+        <header>
+          <h1 className="text-2xl font-bold tracking-tight text-stone-900">Dashboard</h1>
+          <p className="mt-1 text-sm text-stone-500">Overview of your household pantry.</p>
+        </header>
+        <EmptyState
+          icon={<HouseholdsIcon className="h-6 w-6" />}
+          title="Create your first household"
+          description="Set up a household pantry to start tracking groceries and sharing inventory with family or roommates."
+          action={
+            <Link
+              to="/households"
+              className="inline-flex h-11 items-center gap-2 rounded-xl bg-emerald-700 px-5 text-sm font-semibold text-white shadow-sm hover:bg-emerald-800"
+            >
+              <PlusIcon className="h-4 w-4" />
+              Go to Households
+            </Link>
+          }
+        />
+      </div>
+    );
+  }
+
+  const totalItems = summary?.total_items ?? 0;
+  const maxCategoryCount = Math.max(
+    1,
+    ...CATEGORIES.map((category) => summary?.category_counts[category] ?? 0),
+  );
+  const unitEntries = Object.entries(summary?.quantity_by_unit ?? {});
+
+  return (
+    <div className="space-y-6">
+      <header className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <p className="text-xs font-semibold tracking-wider text-emerald-700 uppercase">
+            {activeHousehold.name}
+          </p>
+          <h1 className="mt-0.5 text-2xl font-bold tracking-tight text-stone-900">Dashboard</h1>
+        </div>
+        <Link
+          to="/inventory"
+          className="inline-flex h-10 items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-800"
+        >
+          <InventoryIcon className="h-4 w-4" />
+          Manage inventory
+        </Link>
+      </header>
+
+      {error && <ErrorBanner message={error} onRetry={() => void loadSummary()} />}
+
+      {isLoading && !summary ? (
+        <LoadingSpinner label="Loading pantry summary…" />
+      ) : summary ? (
+        <>
+          {/* Summary KPI Cards */}
+          <section aria-label="Stock summary" className="grid grid-cols-2 gap-3 lg:grid-cols-4 lg:gap-4">
+            <div className="rounded-2xl border border-stone-200/80 bg-white p-4 shadow-sm sm:p-5">
+              <p className="text-xs font-medium text-stone-500">Total items</p>
+              <p className="mt-2 text-3xl font-bold tracking-tight text-stone-900">
+                {summary.total_items}
+              </p>
+              <p className="mt-1 text-xs text-stone-400">Tracked in pantry</p>
+            </div>
+
+            <div className="rounded-2xl border border-emerald-200/70 bg-emerald-50/40 p-4 shadow-sm sm:p-5">
+              <p className="text-xs font-medium text-emerald-800">In stock</p>
+              <p className="mt-2 text-3xl font-bold tracking-tight text-emerald-700">
+                {summary.in_stock_count}
+              </p>
+              <p className="mt-1 text-xs text-emerald-700/70">Above minimum</p>
+            </div>
+
+            <div className="rounded-2xl border border-amber-200/80 bg-amber-50/50 p-4 shadow-sm sm:p-5">
+              <p className="text-xs font-medium text-amber-800">Low stock</p>
+              <p className="mt-2 text-3xl font-bold tracking-tight text-amber-700">
+                {summary.low_stock_count}
+              </p>
+              <p className="mt-1 text-xs text-amber-800/70">At or below minimum</p>
+            </div>
+
+            <div className="rounded-2xl border border-rose-200/80 bg-rose-50/40 p-4 shadow-sm sm:p-5">
+              <p className="text-xs font-medium text-rose-800">Out of stock</p>
+              <p className="mt-2 text-3xl font-bold tracking-tight text-rose-700">
+                {summary.out_of_stock_count}
+              </p>
+              <p className="mt-1 text-xs text-rose-700/70">Empty right now</p>
+            </div>
+          </section>
+
+          <div className="grid gap-5 lg:grid-cols-5">
+            {/* Category Breakdown */}
+            <section className="rounded-2xl border border-stone-200/80 bg-white p-5 shadow-sm lg:col-span-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-semibold text-stone-900">Categories</h2>
+                <span className="text-xs text-stone-500">{totalItems} items total</span>
+              </div>
+
+              <div className="mt-4 space-y-3">
+                {CATEGORIES.map((category) => {
+                  const count = summary.category_counts[category] ?? 0;
+                  const widthPct = totalItems === 0 ? 0 : Math.round((count / maxCategoryCount) * 100);
+                  const barColor = CATEGORY_BAR_COLORS[category] ?? "bg-stone-400";
+                  return (
+                    <div key={category}>
+                      <div className="mb-1 flex items-center justify-between text-sm">
+                        <Link
+                          to={`/inventory?category=${encodeURIComponent(category)}`}
+                          className="font-medium text-stone-700 hover:text-emerald-700"
+                        >
+                          {category}
+                        </Link>
+                        <span className="tabular-nums text-stone-500">{count}</span>
+                      </div>
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-stone-100">
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${barColor}`}
+                          style={{ width: `${widthPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {unitEntries.length > 0 && (
+                <div className="mt-6 border-t border-stone-100 pt-4">
+                  <p className="mb-2.5 text-xs font-semibold tracking-wider text-stone-400 uppercase">
+                    Quantity totals by unit
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {unitEntries.map(([unit, totalQty]) => (
+                      <span
+                        key={unit}
+                        className="inline-flex items-center gap-1 rounded-lg bg-stone-100 px-2.5 py-1 text-xs font-medium text-stone-700"
+                      >
+                        <span className="font-semibold tabular-nums text-stone-900">
+                          {formatQuantity(totalQty)}
+                        </span>
+                        {unit}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Recently Updated */}
+            <section className="rounded-2xl border border-stone-200/80 bg-white p-5 shadow-sm lg:col-span-2">
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-semibold text-stone-900">Recently updated</h2>
+                <Link
+                  to="/inventory"
+                  className="text-xs font-semibold text-emerald-700 hover:text-emerald-800"
+                >
+                  View all
+                </Link>
+              </div>
+
+              {summary.recently_updated.length === 0 ? (
+                <p className="mt-6 text-center text-sm text-stone-500">
+                  No items added yet. Add groceries in Inventory to see activity here.
+                </p>
+              ) : (
+                <ul className="mt-4 divide-y divide-stone-100">
+                  {summary.recently_updated.map((item) => (
+                    <li key={item.id} className="flex items-start justify-between gap-3 py-3 first:pt-0 last:pb-0">
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-semibold text-stone-900">{item.name}</p>
+                        <p className="mt-0.5 text-xs text-stone-500">
+                          {item.category} · {formatRelativeTime(item.updated_at)}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 flex-col items-end gap-1">
+                        <span className="text-sm font-semibold tabular-nums text-stone-900">
+                          {formatQuantity(item.quantity)} {item.unit}
+                        </span>
+                        <StockBadge status={item.stock_status} />
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </div>
+        </>
+      ) : null}
+    </div>
+  );
+}

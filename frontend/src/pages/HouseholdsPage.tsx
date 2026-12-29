@@ -1,0 +1,510 @@
+import { useCallback, useEffect, useState } from "react";
+import type { FormEvent } from "react";
+
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { EmptyState, ErrorBanner, LoadingSpinner } from "../components/EmptyState";
+import { HouseholdsIcon, PlusIcon, TrashIcon } from "../components/Icons";
+import { Modal } from "../components/Modal";
+import { useAuth } from "../context/AuthContext";
+import { useHouseholds } from "../context/HouseholdContext";
+import { useToast } from "../context/ToastContext";
+import { getApiErrorMessage } from "../lib/api";
+import {
+  addHouseholdMember,
+  createHousehold,
+  deleteHousehold,
+  listHouseholdMembers,
+  removeHouseholdMember,
+  transferOwnership,
+  updateHousehold,
+} from "../services/householdService";
+import type { HouseholdMember } from "../types/api";
+
+export function HouseholdsPage() {
+  const { user } = useAuth();
+  const {
+    households,
+    activeHousehold,
+    isLoading,
+    error,
+    setActiveHouseholdId,
+    refreshHouseholds,
+  } = useHouseholds();
+  const toast = useToast();
+
+  const [members, setMembers] = useState<HouseholdMember[]>([]);
+  const [membersLoading, setMembersLoading] = useState(false);
+  const [membersError, setMembersError] = useState<string | null>(null);
+
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [isCreating, setIsCreating] = useState(false);
+
+  const [renameValue, setRenameValue] = useState("");
+  const [isRenaming, setIsRenaming] = useState(false);
+
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [isInviting, setIsInviting] = useState(false);
+  const [inviteError, setInviteError] = useState<string | null>(null);
+
+  const [removingMember, setRemovingMember] = useState<HouseholdMember | null>(null);
+  const [isRemoving, setIsRemoving] = useState(false);
+
+  const [transferTarget, setTransferTarget] = useState<HouseholdMember | null>(null);
+  const [isTransferring, setIsTransferring] = useState(false);
+
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [isDeletingHousehold, setIsDeletingHousehold] = useState(false);
+
+  const isOwner = activeHousehold?.role === "OWNER";
+
+  useEffect(() => {
+    setRenameValue(activeHousehold?.name ?? "");
+    setInviteEmail("");
+    setInviteError(null);
+  }, [activeHousehold?.id, activeHousehold?.name]);
+
+  const loadMembers = useCallback(async () => {
+    if (!activeHousehold) {
+      setMembers([]);
+      return;
+    }
+    setMembersLoading(true);
+    setMembersError(null);
+    try {
+      const list = await listHouseholdMembers(activeHousehold.id);
+      setMembers(list);
+    } catch (err) {
+      setMembersError(getApiErrorMessage(err, "Unable to load household members."));
+    } finally {
+      setMembersLoading(false);
+    }
+  }, [activeHousehold]);
+
+  useEffect(() => {
+    void loadMembers();
+  }, [loadMembers]);
+
+  const handleCreateHousehold = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = newName.trim();
+    if (!trimmed) return;
+    setIsCreating(true);
+    try {
+      const created = await createHousehold(trimmed);
+      await refreshHouseholds(created.id);
+      setNewName("");
+      setCreateOpen(false);
+      toast.success(`Created household "${created.name}".`);
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Unable to create household."));
+    } finally {
+      setIsCreating(false);
+    }
+  };
+
+  const handleRename = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!activeHousehold) return;
+    const trimmed = renameValue.trim();
+    if (!trimmed || trimmed === activeHousehold.name) return;
+    setIsRenaming(true);
+    try {
+      const updated = await updateHousehold(activeHousehold.id, trimmed);
+      await refreshHouseholds(updated.id);
+      toast.success(`Renamed household to "${updated.name}".`);
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Unable to rename household."));
+    } finally {
+      setIsRenaming(false);
+    }
+  };
+
+  const handleInviteMember = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!activeHousehold) return;
+    const trimmed = inviteEmail.trim();
+    if (!trimmed) return;
+    setIsInviting(true);
+    setInviteError(null);
+    try {
+      const added = await addHouseholdMember(activeHousehold.id, trimmed);
+      setInviteEmail("");
+      toast.success(`Added ${added.full_name} to ${activeHousehold.name}.`);
+      await loadMembers();
+    } catch (err) {
+      setInviteError(getApiErrorMessage(err, "Unable to add member."));
+    } finally {
+      setIsInviting(false);
+    }
+  };
+
+  const handleRemoveMember = async () => {
+    if (!activeHousehold || !removingMember) return;
+    setIsRemoving(true);
+    try {
+      await removeHouseholdMember(activeHousehold.id, removingMember.user_id);
+      toast.success(`Removed ${removingMember.full_name}.`);
+      setRemovingMember(null);
+      await loadMembers();
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Unable to remove member."));
+    } finally {
+      setIsRemoving(false);
+    }
+  };
+
+  const handleTransferOwnership = async () => {
+    if (!activeHousehold || !transferTarget) return;
+    setIsTransferring(true);
+    try {
+      await transferOwnership(activeHousehold.id, transferTarget.user_id);
+      toast.success(`Ownership transferred to ${transferTarget.full_name}.`);
+      setTransferTarget(null);
+      await refreshHouseholds(activeHousehold.id);
+      await loadMembers();
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Unable to transfer ownership."));
+    } finally {
+      setIsTransferring(false);
+    }
+  };
+
+  const handleDeleteHousehold = async () => {
+    if (!activeHousehold) return;
+    setIsDeletingHousehold(true);
+    try {
+      const deletedName = activeHousehold.name;
+      await deleteHousehold(activeHousehold.id);
+      setDeleteDialogOpen(false);
+      await refreshHouseholds();
+      toast.success(`Deleted household "${deletedName}".`);
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Unable to delete household."));
+    } finally {
+      setIsDeletingHousehold(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <header className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-stone-900">Households</h1>
+          <p className="mt-1 text-sm text-stone-500">
+            Switch between shared pantries and manage household members.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setCreateOpen(true)}
+          className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-emerald-700 px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-800"
+        >
+          <PlusIcon className="h-4 w-4" />
+          New household
+        </button>
+      </header>
+
+      {error && <ErrorBanner message={error} onRetry={() => void refreshHouseholds()} />}
+
+      {isLoading && households.length === 0 ? (
+        <LoadingSpinner label="Loading households…" />
+      ) : households.length === 0 ? (
+        <EmptyState
+          icon={<HouseholdsIcon className="h-6 w-6" />}
+          title="No households yet"
+          description="Create your first household to invite family members or roommates and share grocery lists."
+          action={
+            <button
+              type="button"
+              onClick={() => setCreateOpen(true)}
+              className="inline-flex h-11 items-center gap-2 rounded-xl bg-emerald-700 px-5 text-sm font-semibold text-white hover:bg-emerald-800"
+            >
+              <PlusIcon className="h-4 w-4" />
+              Create household
+            </button>
+          }
+        />
+      ) : (
+        <div className="grid gap-5 lg:grid-cols-5">
+          {/* Household Selector List */}
+          <section className="space-y-2.5 lg:col-span-2">
+            <h2 className="px-1 text-xs font-semibold tracking-wider text-stone-400 uppercase">
+              Your households
+            </h2>
+            {households.map((household) => {
+              const selected = household.id === activeHousehold?.id;
+              return (
+                <button
+                  key={household.id}
+                  type="button"
+                  onClick={() => setActiveHouseholdId(household.id)}
+                  className={`flex w-full items-center justify-between gap-3 rounded-2xl border p-4 text-left transition ${
+                    selected
+                      ? "border-emerald-600 bg-emerald-50/60 shadow-sm"
+                      : "border-stone-200/80 bg-white hover:border-stone-300"
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-semibold text-stone-900">
+                      {household.name}
+                    </p>
+                    <p className="mt-0.5 text-xs text-stone-500">
+                      {selected ? "Active pantry" : "Tap to switch"}
+                    </p>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ring-inset ${
+                      household.role === "OWNER"
+                        ? "bg-emerald-100 text-emerald-800 ring-emerald-200"
+                        : "bg-stone-100 text-stone-600 ring-stone-200"
+                    }`}
+                  >
+                    {household.role}
+                  </span>
+                </button>
+              );
+            })}
+          </section>
+
+          {/* Active Household Details */}
+          {activeHousehold && (
+            <section className="space-y-5 lg:col-span-3">
+              {/* Rename & Delete (Owner only) */}
+              <div className="rounded-2xl border border-stone-200/80 bg-white p-5 shadow-sm">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-semibold text-stone-900">
+                      {activeHousehold.name}
+                    </h2>
+                    <p className="mt-0.5 text-xs text-stone-500">
+                      Your role:{" "}
+                      <span className="font-semibold text-stone-700">{activeHousehold.role}</span>
+                    </p>
+                  </div>
+                  {isOwner && (
+                    <button
+                      type="button"
+                      onClick={() => setDeleteDialogOpen(true)}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                    >
+                      <TrashIcon className="h-3.5 w-3.5" />
+                      Delete
+                    </button>
+                  )}
+                </div>
+
+                {isOwner ? (
+                  <form onSubmit={handleRename} className="mt-4 flex flex-col gap-2 sm:flex-row">
+                    <input
+                      type="text"
+                      aria-label="Household name"
+                      maxLength={120}
+                      value={renameValue}
+                      onChange={(event) => setRenameValue(event.target.value)}
+                      className="h-10 flex-1 rounded-xl border border-stone-200 bg-white px-3.5 text-sm text-stone-900 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={
+                        isRenaming ||
+                        !renameValue.trim() ||
+                        renameValue.trim() === activeHousehold.name
+                      }
+                      className="inline-flex h-10 items-center justify-center rounded-xl bg-stone-900 px-4 text-sm font-semibold text-white hover:bg-stone-800 disabled:opacity-40"
+                    >
+                      {isRenaming ? "Saving…" : "Rename"}
+                    </button>
+                  </form>
+                ) : (
+                  <p className="mt-3 text-xs text-stone-500">
+                    Only household owners can rename, delete, or manage members.
+                  </p>
+                )}
+              </div>
+
+              {/* Members */}
+              <div className="rounded-2xl border border-stone-200/80 bg-white p-5 shadow-sm">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-base font-semibold text-stone-900">Members</h2>
+                  <span className="text-xs text-stone-500">{members.length} total</span>
+                </div>
+
+                {isOwner && (
+                  <form onSubmit={handleInviteMember} className="mt-4 space-y-2">
+                    <div className="flex flex-col gap-2 sm:flex-row">
+                      <input
+                        type="email"
+                        required
+                        aria-label="Member email"
+                        value={inviteEmail}
+                        onChange={(event) => setInviteEmail(event.target.value)}
+                        placeholder="Add registered user by email…"
+                        className="h-10 flex-1 rounded-xl border border-stone-200 bg-stone-50 px-3.5 text-sm text-stone-900 placeholder:text-stone-400 focus:border-emerald-600 focus:bg-white focus:ring-2 focus:ring-emerald-600/20 focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={isInviting}
+                        className="inline-flex h-10 items-center justify-center rounded-xl bg-emerald-700 px-4 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                      >
+                        {isInviting ? "Adding…" : "Add member"}
+                      </button>
+                    </div>
+                    {inviteError && (
+                      <p role="alert" className="text-xs font-medium text-rose-700">
+                        {inviteError}
+                      </p>
+                    )}
+                  </form>
+                )}
+
+                <div className="mt-4">
+                  {membersError ? (
+                    <ErrorBanner message={membersError} onRetry={() => void loadMembers()} />
+                  ) : membersLoading ? (
+                    <LoadingSpinner label="Loading members…" />
+                  ) : (
+                    <ul className="divide-y divide-stone-100">
+                      {members.map((member) => {
+                        const isSelf = member.user_id === user?.id;
+                        return (
+                          <li
+                            key={member.id}
+                            className="flex flex-col gap-3 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
+                          >
+                            <div className="flex min-w-0 items-center gap-3">
+                              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-stone-100 text-sm font-semibold text-stone-700">
+                                {member.full_name.charAt(0).toUpperCase()}
+                              </div>
+                              <div className="min-w-0">
+                                <p className="truncate text-sm font-semibold text-stone-900">
+                                  {member.full_name}{" "}
+                                  {isSelf && (
+                                    <span className="text-xs font-normal text-stone-400">(you)</span>
+                                  )}
+                                </p>
+                                <p className="truncate text-xs text-stone-500">{member.email}</p>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+                              <span
+                                className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ring-inset ${
+                                  member.role === "OWNER"
+                                    ? "bg-emerald-50 text-emerald-700 ring-emerald-200"
+                                    : "bg-stone-100 text-stone-600 ring-stone-200"
+                                }`}
+                              >
+                                {member.role}
+                              </span>
+
+                              {isOwner && !isSelf && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setTransferTarget(member)}
+                                    className="rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-50"
+                                  >
+                                    Make owner
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`Remove ${member.full_name}`}
+                                    onClick={() => setRemovingMember(member)}
+                                    className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-100"
+                                  >
+                                    Remove
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
+        </div>
+      )}
+
+      {/* Create Household Modal */}
+      <Modal
+        open={createOpen}
+        title="Create household"
+        description="You'll be assigned as the owner and can invite others by email."
+        onClose={() => setCreateOpen(false)}
+      >
+        <form onSubmit={handleCreateHousehold} className="space-y-4">
+          <div>
+            <label
+              htmlFor="new-household-name"
+              className="mb-1.5 block text-sm font-medium text-stone-700"
+            >
+              Household name
+            </label>
+            <input
+              id="new-household-name"
+              type="text"
+              required
+              maxLength={120}
+              value={newName}
+              onChange={(event) => setNewName(event.target.value)}
+              placeholder="e.g. Main Kitchen"
+              className="h-11 w-full rounded-xl border border-stone-200 bg-white px-3.5 text-sm text-stone-900 placeholder:text-stone-400 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 focus:outline-none"
+            />
+          </div>
+          <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+            <button
+              type="button"
+              onClick={() => setCreateOpen(false)}
+              className="inline-flex h-10 items-center justify-center rounded-xl border border-stone-200 bg-white px-4 text-sm font-medium text-stone-700 hover:bg-stone-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={isCreating || !newName.trim()}
+              className="inline-flex h-10 items-center justify-center rounded-xl bg-emerald-700 px-5 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+            >
+              {isCreating ? "Creating…" : "Create"}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      <ConfirmDialog
+        open={Boolean(removingMember)}
+        title="Remove member?"
+        description={`${removingMember?.full_name ?? ""} will lose access to ${activeHousehold?.name ?? "this household"}.`}
+        confirmLabel="Remove"
+        isBusy={isRemoving}
+        onCancel={() => setRemovingMember(null)}
+        onConfirm={() => void handleRemoveMember()}
+      />
+
+      <ConfirmDialog
+        open={Boolean(transferTarget)}
+        title="Transfer ownership?"
+        description={`${transferTarget?.full_name ?? ""} will become the OWNER of ${activeHousehold?.name ?? "this household"} and your role will change to MEMBER.`}
+        confirmLabel="Transfer ownership"
+        tone="primary"
+        isBusy={isTransferring}
+        onCancel={() => setTransferTarget(null)}
+        onConfirm={() => void handleTransferOwnership()}
+      />
+
+      <ConfirmDialog
+        open={deleteDialogOpen}
+        title="Delete household?"
+        description={`This will permanently delete "${activeHousehold?.name ?? ""}" and all of its inventory items and memberships.`}
+        confirmLabel="Delete household"
+        isBusy={isDeletingHousehold}
+        onCancel={() => setDeleteDialogOpen(false)}
+        onConfirm={() => void handleDeleteHousehold()}
+      />
+    </div>
+  );
+}
