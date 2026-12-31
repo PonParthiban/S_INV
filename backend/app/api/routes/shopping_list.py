@@ -74,6 +74,14 @@ def _get_item_or_404(
     return item
 
 
+def _is_duplicate_pending_integrity_error(exc: IntegrityError) -> bool:
+    message = str(exc.orig if exc.orig is not None else exc).lower()
+    if "uq_shopping_list_items_pending_hh_lower_name" in message:
+        return True
+    # SQLite reports unique expression indexes via column expressions instead of index names.
+    return "unique constraint failed" in message and "shopping_list_items" in message
+
+
 def _ensure_no_duplicate_pending(
     db: Session,
     household_id: uuid.UUID,
@@ -118,7 +126,18 @@ def create_shopping_list_item(
     db.add(item)
     try:
         db.commit()
-    except (IntegrityError, DataError):
+    except IntegrityError as exc:
+        db.rollback()
+        if _is_duplicate_pending_integrity_error(exc):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f'"{payload.name}" is already on the pending shopping list',
+            )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid shopping list item data",
+        )
+    except DataError:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -287,7 +306,18 @@ def update_shopping_list_item(
 
     try:
         db.commit()
-    except (IntegrityError, DataError):
+    except IntegrityError as exc:
+        db.rollback()
+        if _is_duplicate_pending_integrity_error(exc):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f'"{new_name}" is already on the pending shopping list',
+            )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid shopping list item data",
+        )
+    except DataError:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

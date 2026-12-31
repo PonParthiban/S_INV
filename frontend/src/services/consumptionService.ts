@@ -86,12 +86,20 @@ export async function getConsumptionAnalytics(
 
 export async function getConsumptionPredictions(
   householdId: string,
-  refresh = true,
   signal?: AbortSignal,
 ): Promise<ConsumptionPredictionsResponse> {
   const { data } = await api.get<ConsumptionPredictionsResponse>(
     `/api/v1/households/${householdId}/consumption/predictions`,
-    { params: { refresh }, signal },
+    { signal },
+  );
+  return data;
+}
+
+export async function refreshConsumptionPredictions(
+  householdId: string,
+): Promise<ConsumptionPredictionsResponse> {
+  const { data } = await api.post<ConsumptionPredictionsResponse>(
+    `/api/v1/households/${householdId}/consumption/predictions/refresh`,
   );
   return data;
 }

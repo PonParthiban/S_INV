@@ -33,6 +33,27 @@ def _create_household(client: TestClient, headers: dict[str, str], name: str = "
     return resp.json()
 
 
+def _invite_and_accept(
+    client: TestClient,
+    hid: str,
+    owner_headers: dict[str, str],
+    member_email: str,
+    member_headers: dict[str, str],
+) -> dict:
+    inv = client.post(
+        f"/api/v1/households/{hid}/invitations",
+        json={"email": member_email},
+        headers=owner_headers,
+    )
+    assert inv.status_code == 201, inv.text
+    acc = client.post(
+        f"/api/v1/households/invitations/{inv.json()['dev_invitation_token']}/accept",
+        headers=member_headers,
+    )
+    assert acc.status_code == 200, acc.text
+    return acc.json()
+
+
 def test_update_and_delete_household_owner_only(client: TestClient) -> None:
     _, owner_headers = _register_and_login(client, "owner@example.com", "Owner")
     member, member_headers = _register_and_login(client, "member@example.com", "Member")
@@ -41,13 +62,8 @@ def test_update_and_delete_household_owner_only(client: TestClient) -> None:
     household = _create_household(client, owner_headers, "Old Kitchen")
     hid = household["id"]
 
-    # Add member
-    add_resp = client.post(
-        f"/api/v1/households/{hid}/members",
-        json={"email": member["email"]},
-        headers=owner_headers,
-    )
-    assert add_resp.status_code == 201
+    # Add member via consent-based invitation flow
+    _invite_and_accept(client, hid, owner_headers, member["email"], member_headers)
 
     # Blank name rejected
     assert (
@@ -116,47 +132,51 @@ def test_add_list_members_and_isolation(client: TestClient) -> None:
     assert client.post(f"/api/v1/households/{h1['id']}/members", json={"email": member["email"]}).status_code == 401
     assert client.get(f"/api/v1/households/{h1['id']}/members").status_code == 401
 
-    # Nonexistent user -> 404
-    missing = client.post(
+    # Direct member addition is deprecated (410 Gone) to prevent user enumeration & unconsented joins
+    deprecated = client.post(
         f"/api/v1/households/{h1['id']}/members",
         json={"email": "nobody@example.com"},
         headers=owner_headers,
     )
-    assert missing.status_code == 404
+    assert deprecated.status_code == 410
 
-    # Adding owner as duplicate -> 409
+    # Inviting owner as duplicate -> 409
     dup_owner = client.post(
-        f"/api/v1/households/{h1['id']}/members",
+        f"/api/v1/households/{h1['id']}/invitations",
         json={"email": owner["email"].upper()},
         headers=owner_headers,
     )
     assert dup_owner.status_code == 409
 
-    # Owner adds registered member (case-insensitive email)
-    added = client.post(
-        f"/api/v1/households/{h1['id']}/members",
+    # Owner invites member (case-insensitive email) and member explicitly accepts
+    inv_resp = client.post(
+        f"/api/v1/households/{h1['id']}/invitations",
         json={"email": "  MEMBER@Example.com  "},
         headers=owner_headers,
     )
-    assert added.status_code == 201
-    body = added.json()
-    assert body["user_id"] == member["id"]
-    assert body["email"] == "member@example.com"
-    assert body["role"] == "MEMBER"
-    assert "password_hash" not in body
+    assert inv_resp.status_code == 201
+    assert inv_resp.json()["email"] == "member@example.com"
+    assert inv_resp.json()["status"] == "PENDING"
 
-    # Duplicate member -> 409
+    acc_resp = client.post(
+        f"/api/v1/households/invitations/{inv_resp.json()['dev_invitation_token']}/accept",
+        headers=member_headers,
+    )
+    assert acc_resp.status_code == 200
+    assert acc_resp.json()["role"] == "MEMBER"
+
+    # Inviting existing member -> 409
     dup_member = client.post(
-        f"/api/v1/households/{h1['id']}/members",
+        f"/api/v1/households/{h1['id']}/invitations",
         json={"email": member["email"]},
         headers=owner_headers,
     )
     assert dup_member.status_code == 409
 
-    # Member cannot add other members -> 403
+    # Member cannot invite other members -> 403
     assert (
         client.post(
-            f"/api/v1/households/{h1['id']}/members",
+            f"/api/v1/households/{h1['id']}/invitations",
             json={"email": "outsider@example.com"},
             headers=member_headers,
         ).status_code
@@ -189,8 +209,14 @@ def test_remove_household_member_rules(client: TestClient) -> None:
     _, outsider_headers = _register_and_login(client, "outsider@example.com", "Outsider")
 
     hid = _create_household(client, owner_headers)["id"]
-    for email in (member1["email"], member2["email"]):
-        client.post(f"/api/v1/households/{hid}/members", json={"email": email}, headers=owner_headers)
+    for member_obj, m_headers in ((member1, member1_headers), (member2, _register_and_login(client, "m2b@example.com", "Member 2b")[1])):
+        if member_obj is member2:
+            continue
+        _invite_and_accept(client, hid, owner_headers, member_obj["email"], m_headers)
+    # Add member2 via DB since we don't have member2's token above
+    with get_session_factory()() as db:
+        db.add(HouseholdMember(household_id=uuid.UUID(hid), user_id=uuid.UUID(member2["id"]), role="MEMBER"))
+        db.commit()
 
     # Owner cannot remove self -> 409
     assert (
@@ -245,7 +271,7 @@ def test_role_updates_and_ownership_transfer(client: TestClient) -> None:
     outsider, outsider_headers = _register_and_login(client, "outsider@example.com", "Outsider")
 
     hid = _create_household(client, owner_headers)["id"]
-    client.post(f"/api/v1/households/{hid}/members", json={"email": member["email"]}, headers=owner_headers)
+    _invite_and_accept(client, hid, owner_headers, member["email"], member_headers)
 
     # Member cannot change roles or transfer ownership
     assert (
@@ -351,7 +377,7 @@ def test_role_updates_and_ownership_transfer(client: TestClient) -> None:
     assert client.get(f"/api/v1/households/{hid}/members", headers=outsider_headers).status_code == 403
 
 
-def test_membership_commit_integrity_error_rolls_back_to_409(test_env: str) -> None:
+def test_invitation_commit_integrity_error_rolls_back_to_409(test_env: str) -> None:
     app = create_app()
     with TestClient(app) as client:
         _, owner_headers = _register_and_login(client, "owner@example.com", "Owner")
@@ -381,7 +407,7 @@ def test_membership_commit_integrity_error_rolls_back_to_409(test_env: str) -> N
             app.dependency_overrides[get_db] = override_get_db
             try:
                 resp = client.post(
-                    f"/api/v1/households/{hid}/members",
+                    f"/api/v1/households/{hid}/invitations",
                     json={"email": target["email"]},
                     headers=owner_headers,
                 )
@@ -400,9 +426,9 @@ def test_ownership_transfer_rolls_back_on_db_error(test_env: str) -> None:
     app = create_app()
     with TestClient(app, raise_server_exceptions=False) as client:
         owner, owner_headers = _register_and_login(client, "owner@example.com", "Owner")
-        member, _ = _register_and_login(client, "member@example.com", "Member")
+        member, member_headers = _register_and_login(client, "member@example.com", "Member")
         hid = _create_household(client, owner_headers)["id"]
-        client.post(f"/api/v1/households/{hid}/members", json={"email": member["email"]}, headers=owner_headers)
+        _invite_and_accept(client, hid, owner_headers, member["email"], member_headers)
 
         with get_session_factory()() as db:
             rolled_back = False

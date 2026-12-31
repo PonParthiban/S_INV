@@ -16,12 +16,24 @@ services:
       timeout: 5s
       retries: 10
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   backend:
     build:
       context: ./backend
     restart: unless-stopped
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
     environment:
@@ -33,16 +45,26 @@ services:
       DB_POOL_RECYCLE: ${DB_POOL_RECYCLE:-1800}
       SECRET_KEY: ${SECRET_KEY:-dev-only-change-me-in-production}
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
-      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-60}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-15}
+      REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-14}
+      COOKIE_SAMESITE: ${COOKIE_SAMESITE:-lax}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
+      INVITATION_EXPIRE_HOURS: ${INVITATION_EXPIRE_HOURS:-48}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-redis}
+      RATE_LIMIT_ALLOW_MEMORY_FALLBACK: ${RATE_LIMIT_ALLOW_MEMORY_FALLBACK:-false}
       RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
       RATE_LIMIT_AUTH_LOGIN_PER_MINUTE: ${RATE_LIMIT_AUTH_LOGIN_PER_MINUTE:-10}
       RATE_LIMIT_AUTH_REGISTER_PER_MINUTE: ${RATE_LIMIT_AUTH_REGISTER_PER_MINUTE:-5}
+      RATE_LIMIT_AUTH_REFRESH_PER_MINUTE: ${RATE_LIMIT_AUTH_REFRESH_PER_MINUTE:-30}
       RATE_LIMIT_AUTH_ME_PER_MINUTE: ${RATE_LIMIT_AUTH_ME_PER_MINUTE:-60}
       RATE_LIMIT_UPLOAD_PER_MINUTE: ${RATE_LIMIT_UPLOAD_PER_MINUTE:-10}
       RATE_LIMIT_PROCESS_PER_MINUTE: ${RATE_LIMIT_PROCESS_PER_MINUTE:-10}
       RATE_LIMIT_NOTIFICATIONS_GENERATE_PER_MINUTE: ${RATE_LIMIT_NOTIFICATIONS_GENERATE_PER_MINUTE:-6}
+      RATE_LIMIT_INVITATIONS_PER_MINUTE: ${RATE_LIMIT_INVITATIONS_PER_MINUTE:-20}
       DOCUMENT_STORAGE_DIR: /app/uploads
       DOCUMENT_MAX_FILE_SIZE_MB: ${DOCUMENT_MAX_FILE_SIZE_MB:-10}
       DOCUMENT_MAX_PDF_PAGES: ${DOCUMENT_MAX_PDF_PAGES:-5}

@@ -134,8 +134,9 @@ def test_login_success_and_invalid_credentials(client: TestClient) -> None:
     assert ok.status_code == 200
     body = ok.json()
     assert body["token_type"] == "bearer"
-    assert body["expires_in"] == 3600
+    assert body["expires_in"] == 900
     assert isinstance(body["access_token"], str) and len(body["access_token"]) > 20
+    assert isinstance(body["csrf_token"], str) and len(body["csrf_token"]) > 20
 
     wrong_pw = client.post(
         "/auth/login",

@@ -385,6 +385,7 @@ def test_production_secret_and_settings_validation(monkeypatch) -> None:
                 database_url="postgresql+psycopg://smart_pantry:smart_pantry_dev@db:5432/smart_pantry",
                 secret_key=strong_secret,
                 cors_origins="https://pantry.example.com",
+                redis_url="redis://redis:6379/0",
             )
         )
 
@@ -396,6 +397,45 @@ def test_production_secret_and_settings_validation(monkeypatch) -> None:
                 database_url="postgresql+psycopg://prod_user:StrongDbPass99!@db:5432/smart_pantry",
                 secret_key=strong_secret,
                 cors_origins="*",
+                redis_url="redis://redis:6379/0",
+            )
+        )
+
+    # Insecure cookie flag rejected in production
+    with pytest.raises(RuntimeError, match="COOKIE_SECURE"):
+        validate_runtime_settings(
+            Settings(
+                app_env="production",
+                database_url="postgresql+psycopg://prod_user:StrongDbPass99!@db:5432/smart_pantry",
+                secret_key=strong_secret,
+                cors_origins="https://pantry.example.com",
+                redis_url="redis://redis:6379/0",
+                cookie_secure=False,
+            )
+        )
+
+    # In-memory rate limiting rejected in production
+    with pytest.raises(RuntimeError, match="RATE_LIMIT_BACKEND"):
+        validate_runtime_settings(
+            Settings(
+                app_env="production",
+                database_url="postgresql+psycopg://prod_user:StrongDbPass99!@db:5432/smart_pantry",
+                secret_key=strong_secret,
+                cors_origins="https://pantry.example.com",
+                redis_url="redis://redis:6379/0",
+                rate_limit_backend="memory",
+            )
+        )
+
+    # Missing REDIS_URL rejected in production when rate limiting is enabled
+    with pytest.raises(RuntimeError, match="REDIS_URL"):
+        validate_runtime_settings(
+            Settings(
+                app_env="production",
+                database_url="postgresql+psycopg://prod_user:StrongDbPass99!@db:5432/smart_pantry",
+                secret_key=strong_secret,
+                cors_origins="https://pantry.example.com",
+                redis_url="",
             )
         )
 
@@ -404,6 +444,7 @@ def test_production_secret_and_settings_validation(monkeypatch) -> None:
     monkeypatch.setenv("SECRET_KEY", "dev-only-change-me-in-production")
     monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://prod_user:StrongDbPass99!@db:5432/smart_pantry")
     monkeypatch.setenv("CORS_ORIGINS", "https://pantry.example.com")
+    monkeypatch.setenv("REDIS_URL", "redis://redis:6379/0")
     get_settings.cache_clear()
     try:
         with pytest.raises(RuntimeError, match="SECRET_KEY"):

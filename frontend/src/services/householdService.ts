@@ -1,5 +1,11 @@
 import { api } from "../lib/api";
-import type { Household, HouseholdMember, HouseholdRole } from "../types/api";
+import type {
+  Household,
+  HouseholdInvitation,
+  HouseholdMember,
+  HouseholdRole,
+  UserInvitation,
+} from "../types/api";
 
 export async function listHouseholds(): Promise<Household[]> {
   const { data } = await api.get<Household[]>("/api/v1/households");
@@ -25,13 +31,51 @@ export async function listHouseholdMembers(householdId: string): Promise<Househo
   return data;
 }
 
-export async function addHouseholdMember(
+export async function createHouseholdInvitation(
   householdId: string,
   email: string,
-): Promise<HouseholdMember> {
-  const { data } = await api.post<HouseholdMember>(`/api/v1/households/${householdId}/members`, {
-    email,
-  });
+): Promise<HouseholdInvitation> {
+  const { data } = await api.post<HouseholdInvitation>(
+    `/api/v1/households/${householdId}/invitations`,
+    { email },
+  );
+  return data;
+}
+
+export async function listHouseholdInvitations(
+  householdId: string,
+): Promise<HouseholdInvitation[]> {
+  const { data } = await api.get<HouseholdInvitation[]>(
+    `/api/v1/households/${householdId}/invitations`,
+  );
+  return data;
+}
+
+export async function listMyInvitations(): Promise<UserInvitation[]> {
+  const { data } = await api.get<UserInvitation[]>("/api/v1/households/invitations");
+  return data;
+}
+
+export async function acceptInvitationByToken(token: string): Promise<Household> {
+  const { data } = await api.post<Household>(
+    `/api/v1/households/invitations/${encodeURIComponent(token.trim())}/accept`,
+  );
+  return data;
+}
+
+export async function acceptInvitationById(invitationId: string): Promise<Household> {
+  const { data } = await api.post<Household>(
+    `/api/v1/households/invitations/id/${invitationId}/accept`,
+  );
+  return data;
+}
+
+export async function revokeHouseholdInvitation(
+  invitationId: string,
+): Promise<HouseholdInvitation> {
+  const { data } = await api.post<HouseholdInvitation>(
+    `/api/v1/households/invitations/${invitationId}/revoke`,
+  );
   return data;
 }
 

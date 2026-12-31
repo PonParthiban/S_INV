@@ -45,6 +45,35 @@ export interface TokenResponse {
   access_token: string;
   token_type: string;
   expires_in: number;
+  csrf_token?: string | null;
+}
+
+export type InvitationStatus = "PENDING" | "ACCEPTED" | "REVOKED" | "EXPIRED";
+
+export interface HouseholdInvitation {
+  id: string;
+  household_id: string;
+  household_name: string | null;
+  email: string;
+  role: HouseholdRole;
+  status: InvitationStatus;
+  expires_at: string;
+  accepted_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+  delivery_status: string;
+  dev_invitation_token?: string | null;
+}
+
+export interface UserInvitation {
+  id: string;
+  household_id: string;
+  household_name: string;
+  email: string;
+  role: HouseholdRole;
+  status: InvitationStatus;
+  expires_at: string;
+  created_at: string;
 }
 
 export interface Household {

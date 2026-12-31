@@ -412,6 +412,103 @@ def get_household_analytics(
     }
 
 
+def get_persisted_household_predictions(
+    db: Session,
+    household_id: uuid.UUID,
+) -> tuple[date, list[ItemForecastResult]]:
+    """Read the latest persisted prediction snapshot per item without writing to the DB."""
+    rows = list(
+        db.scalars(
+            select(ConsumptionPrediction)
+            .where(ConsumptionPrediction.household_id == household_id)
+            .order_by(
+                ConsumptionPrediction.prediction_date.desc(),
+                ConsumptionPrediction.created_at.desc(),
+                ConsumptionPrediction.id.asc(),
+            )
+        ).all()
+    )
+    if not rows:
+        return _utc_today(), []
+
+    latest_by_key: dict[str, ConsumptionPrediction] = {}
+    for row in rows:
+        key = (
+            f"item:{row.inventory_item_id}"
+            if row.inventory_item_id is not None
+            else f"deleted:{row.item_name.lower()}:{row.unit}"
+        )
+        if key not in latest_by_key:
+            latest_by_key[key] = row
+
+    item_ids = [
+        row.inventory_item_id for row in latest_by_key.values() if row.inventory_item_id is not None
+    ]
+    items_by_id: dict[uuid.UUID, InventoryItem] = {}
+    if item_ids:
+        items = db.scalars(
+            select(InventoryItem).where(
+                InventoryItem.household_id == household_id,
+                InventoryItem.id.in_(item_ids),
+            )
+        ).all()
+        items_by_id = {item.id: item for item in items}
+
+    as_of_date = max(row.prediction_date for row in latest_by_key.values())
+    results: list[ItemForecastResult] = []
+    for row in latest_by_key.values():
+        inv_item = items_by_id.get(row.inventory_item_id) if row.inventory_item_id is not None else None
+        current_stock = _q3(inv_item.quantity) if inv_item is not None else None
+        freq_per_week = round(7.0 / row.avg_interval_days, 2) if row.avg_interval_days else None
+        avg_weekly = _q3(row.moving_avg_daily * 7) if row.moving_avg_daily is not None else None
+        confidence = PredictionConfidence(row.confidence)
+        pattern_label = (
+            "insufficient_history"
+            if confidence == PredictionConfidence.INSUFFICIENT_DATA
+            else _classify_pattern(row.avg_interval_days, row.coefficient_of_variation, row.records_used)
+        )
+        results.append(
+            ItemForecastResult(
+                inventory_item_id=row.inventory_item_id,
+                item_name=inv_item.name if inv_item is not None else row.item_name,
+                category=ItemCategory(inv_item.category if inv_item is not None else row.category),
+                unit=ItemUnit(row.unit),
+                records_used=row.records_used,
+                unique_days=0,
+                span_days=0,
+                total_consumed=Decimal("0"),
+                last_consumed_at=None,
+                avg_interval_days=row.avg_interval_days,
+                frequency_per_week=freq_per_week,
+                moving_avg_daily=row.moving_avg_daily,
+                weighted_avg_daily=row.weighted_avg_daily,
+                avg_daily_consumption=row.moving_avg_daily,
+                avg_weekly_consumption=avg_weekly,
+                predicted_daily_quantity=row.predicted_daily_quantity,
+                predicted_weekly_quantity=row.predicted_weekly_quantity,
+                weekday_factor=row.weekday_factor,
+                coefficient_of_variation=row.coefficient_of_variation,
+                trend_direction=ConsumptionTrend(row.trend_direction),
+                trend_change_pct=row.trend_change_pct,
+                behavior_shift_detected=row.behavior_shift_detected,
+                confidence=confidence,
+                confidence_reason=row.confidence_reason,
+                current_stock=current_stock,
+                estimated_days_remaining=row.estimated_days_remaining,
+                pattern_label=pattern_label,
+            )
+        )
+
+    results.sort(
+        key=lambda r: (
+            r.estimated_days_remaining is None,
+            r.estimated_days_remaining if r.estimated_days_remaining is not None else 999999.0,
+            -r.records_used,
+        )
+    )
+    return as_of_date, results
+
+
 def generate_household_predictions(
     db: Session,
     household_id: uuid.UUID,
@@ -437,37 +534,45 @@ def generate_household_predictions(
                     ConsumptionPrediction.household_id == household_id,
                     ConsumptionPrediction.inventory_item_id == forecast.inventory_item_id,
                     ConsumptionPrediction.prediction_date == target_date,
-                    ConsumptionPrediction.evaluated_at.is_(None),
                 )
             )
             if existing is None:
-                db.add(
-                    ConsumptionPrediction(
-                        household_id=household_id,
-                        inventory_item_id=forecast.inventory_item_id,
-                        item_name=forecast.item_name,
-                        category=forecast.category.value,
-                        unit=forecast.unit.value,
-                        prediction_date=target_date,
-                        window_days=window_days,
-                        records_used=forecast.records_used,
-                        predicted_daily_quantity=forecast.predicted_daily_quantity,
-                        predicted_weekly_quantity=forecast.predicted_weekly_quantity,
-                        moving_avg_daily=forecast.moving_avg_daily,
-                        weighted_avg_daily=forecast.weighted_avg_daily,
-                        avg_interval_days=forecast.avg_interval_days,
-                        coefficient_of_variation=forecast.coefficient_of_variation,
-                        weekday_factor=forecast.weekday_factor,
-                        trend_direction=forecast.trend_direction.value,
-                        trend_change_pct=forecast.trend_change_pct,
-                        behavior_shift_detected=forecast.behavior_shift_detected,
-                        confidence=forecast.confidence.value,
-                        confidence_reason=forecast.confidence_reason,
-                        estimated_days_remaining=forecast.estimated_days_remaining,
-                    )
-                )
-            else:
+                try:
+                    with db.begin_nested():
+                        db.add(
+                            ConsumptionPrediction(
+                                household_id=household_id,
+                                inventory_item_id=forecast.inventory_item_id,
+                                item_name=forecast.item_name,
+                                category=forecast.category.value,
+                                unit=forecast.unit.value,
+                                prediction_date=target_date,
+                                window_days=window_days,
+                                records_used=forecast.records_used,
+                                predicted_daily_quantity=forecast.predicted_daily_quantity,
+                                predicted_weekly_quantity=forecast.predicted_weekly_quantity,
+                                moving_avg_daily=forecast.moving_avg_daily,
+                                weighted_avg_daily=forecast.weighted_avg_daily,
+                                avg_interval_days=forecast.avg_interval_days,
+                                coefficient_of_variation=forecast.coefficient_of_variation,
+                                weekday_factor=forecast.weekday_factor,
+                                trend_direction=forecast.trend_direction.value,
+                                trend_change_pct=forecast.trend_change_pct,
+                                behavior_shift_detected=forecast.behavior_shift_detected,
+                                confidence=forecast.confidence.value,
+                                confidence_reason=forecast.confidence_reason,
+                                estimated_days_remaining=forecast.estimated_days_remaining,
+                            )
+                        )
+                        db.flush()
+                except IntegrityError:
+                    # Concurrent refresh inserted the snapshot for this household/item/date.
+                    continue
+            elif existing.evaluated_at is None:
                 existing.item_name = forecast.item_name
+                existing.category = forecast.category.value
+                existing.unit = forecast.unit.value
+                existing.window_days = window_days
                 existing.records_used = forecast.records_used
                 existing.predicted_daily_quantity = forecast.predicted_daily_quantity
                 existing.predicted_weekly_quantity = forecast.predicted_weekly_quantity
@@ -482,6 +587,7 @@ def generate_household_predictions(
                 existing.confidence = forecast.confidence.value
                 existing.confidence_reason = forecast.confidence_reason
                 existing.estimated_days_remaining = forecast.estimated_days_remaining
+            # Already-evaluated snapshots stay immutable and never get duplicated.
 
     if persist:
         db.commit()

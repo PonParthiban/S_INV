@@ -18,6 +18,16 @@ export async function loginUser(payload: {
   return data;
 }
 
+export async function logoutUser(csrfToken?: string | null): Promise<void> {
+  const headers = csrfToken ? { "X-CSRF-Token": csrfToken } : undefined;
+  await api.post("/auth/logout", null, { headers });
+}
+
+export async function logoutAllSessions(): Promise<{ revoked_sessions: number }> {
+  const { data } = await api.post<{ revoked_sessions: number }>("/auth/logout-all");
+  return data;
+}
+
 export async function fetchCurrentUser(): Promise<User> {
   const { data } = await api.get<User>("/api/v1/users/me");
   return data;

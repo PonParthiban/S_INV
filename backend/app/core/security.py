@@ -1,5 +1,9 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
+import secrets
 from typing import Any
+import uuid
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
@@ -26,7 +30,25 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
         return False
 
 
-def create_access_token(subject: str, expires_delta: timedelta | None = None) -> str:
+def generate_opaque_token(nbytes: int = 48) -> str:
+    """Generate a cryptographically secure URL-safe random token."""
+    return secrets.token_urlsafe(nbytes)
+
+
+def hash_opaque_token(raw_token: str) -> str:
+    """Return the SHA-256 hex digest of an opaque token for database storage."""
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def constant_time_equals(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def create_access_token(
+    subject: str,
+    expires_delta: timedelta | None = None,
+    session_id: str | None = None,
+) -> str:
     settings = get_settings()
     secret_key = _get_signing_key()
     now = datetime.now(timezone.utc)
@@ -39,8 +61,11 @@ def create_access_token(subject: str, expires_delta: timedelta | None = None) ->
         "sub": subject,
         "iat": now,
         "exp": expire,
+        "jti": str(uuid.uuid4()),
         "type": "access",
     }
+    if session_id is not None:
+        payload["sid"] = session_id
     return jwt.encode(payload, secret_key, algorithm=settings.jwt_algorithm)
 
 

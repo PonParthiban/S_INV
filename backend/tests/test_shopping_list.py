@@ -62,7 +62,17 @@ def test_shopping_list_crud_owner_and_member(client: TestClient) -> None:
     _, owner_headers = _register_and_login(client, "owner@example.com", "Owner")
     member, member_headers = _register_and_login(client, "member@example.com", "Member")
     hid = _create_household(client, owner_headers)
-    client.post(f"/api/v1/households/{hid}/members", json={"email": member["email"]}, headers=owner_headers)
+    inv_resp = client.post(
+        f"/api/v1/households/{hid}/invitations",
+        json={"email": member["email"]},
+        headers=owner_headers,
+    )
+    assert inv_resp.status_code == 201, inv_resp.text
+    acc_resp = client.post(
+        f"/api/v1/households/invitations/{inv_resp.json()['dev_invitation_token']}/accept",
+        headers=member_headers,
+    )
+    assert acc_resp.status_code == 200, acc_resp.text
 
     created = _add_shopping_item(
         client,

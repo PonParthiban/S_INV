@@ -5,13 +5,13 @@ import uuid
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from sqlalchemy import func, select, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_household_membership
 from app.core.config import get_settings
 from app.core.rate_limit import enforce_rate_limit, get_client_ip
-from app.db.session import get_db
+from app.db.session import get_db, get_session_factory
 from app.models.document_import import DocumentImport, ReceiptPrice
 from app.models.enums import DocumentProcessingStatus, DocumentType
 from app.models.inventory_item import InventoryItem
@@ -225,73 +225,128 @@ def process_document_import(
     enforce_rate_limit(f"process:ip:{client_ip}", settings.rate_limit_process_per_minute)
     enforce_rate_limit(f"process:user:{current_user.id}", settings.rate_limit_process_per_minute)
 
-    doc = _get_doc_or_404(db, household_id, document_id)
-
-    if doc.is_applied:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="This document import has already been confirmed and applied.",
+    # Phase 1: Atomically claim the document with a conditional status transition.
+    claim_stmt = (
+        update(DocumentImport)
+        .where(
+            DocumentImport.id == document_id,
+            DocumentImport.household_id == household_id,
+            DocumentImport.is_applied.is_(False),
+            DocumentImport.processing_status != DocumentProcessingStatus.PROCESSING.value,
         )
-
-    doc.processing_status = DocumentProcessingStatus.PROCESSING.value
-    doc.error_message = None
-    db.commit()
-
+        .values(
+            processing_status=DocumentProcessingStatus.PROCESSING.value,
+            error_message=None,
+            updated_at=func.now(),
+        )
+    )
     try:
-        check_optional_ai_provider()
-        stored_path = resolve_stored_path(household_id, doc.stored_filename)
-        if not stored_path.exists():
-            raise FileNotFoundError("Stored document file is missing on server.")
+        claim_result = db.execute(claim_stmt)
+        if claim_result.rowcount == 0:
+            db.rollback()
+            existing = _get_doc_or_404(db, household_id, document_id)
+            if existing.is_applied:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="This document import has already been confirmed and applied.",
+                )
+            if existing.processing_status == DocumentProcessingStatus.PROCESSING.value:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="This document import is already being processed.",
+                )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This document import cannot be processed in its current state.",
+            )
 
-        ocr_result = extract_document_text(stored_path, doc.content_type)
-        doc_type, _ = classify_document(ocr_result.text)
-        extracted = extract_structured_data(doc_type, ocr_result.text, ocr_result.confidence)
-
-        doc.extracted_text = ocr_result.text
-        doc.ocr_engine = ocr_result.engine
-        doc.ocr_confidence = ocr_result.confidence
-        doc.page_count = ocr_result.page_count
-        doc.document_type = doc_type.value
-        doc.extracted_data = extracted.model_dump(mode="json")
-        doc.processing_status = DocumentProcessingStatus.COMPLETED.value
-        doc.error_message = None
-    except OcrProcessingTimeoutError:
-        logger.warning("OCR timed out for document_id=%s household_id=%s", document_id, household_id)
-        doc.processing_status = DocumentProcessingStatus.FAILED.value
-        doc.error_message = "Document OCR timed out. Please try a smaller or clearer image."
-    except OcrEngineUnavailableError:
-        logger.warning("OCR engine unavailable for document_id=%s", document_id)
-        doc.processing_status = DocumentProcessingStatus.FAILED.value
-        doc.error_message = "OCR service is currently unavailable on the server."
-    except AiProviderUnavailableError:
-        logger.warning("Optional AI provider unavailable for document_id=%s", document_id)
-        doc.processing_status = DocumentProcessingStatus.FAILED.value
-        doc.error_message = "Optional AI extraction provider is not configured or unavailable."
-    except DocumentValidationError as exc:
-        logger.warning("Document validation failed during processing document_id=%s", document_id)
-        doc.processing_status = DocumentProcessingStatus.FAILED.value
-        doc.error_message = str(exc)
-    except FileNotFoundError:
-        logger.warning("Stored file missing for document_id=%s household_id=%s", document_id, household_id)
-        doc.processing_status = DocumentProcessingStatus.FAILED.value
-        doc.error_message = "Stored document file could not be found."
-    except ValueError:
-        logger.warning("Invalid document content during processing document_id=%s", document_id)
-        doc.processing_status = DocumentProcessingStatus.FAILED.value
-        doc.error_message = "Document could not be processed due to invalid content or dimensions."
-    except Exception:
-        logger.exception("Unexpected error while processing document_id=%s", document_id)
-        doc.processing_status = DocumentProcessingStatus.FAILED.value
-        doc.error_message = "Unexpected error while processing document."
-
-    try:
+        claimed_row = db.execute(
+            select(DocumentImport.stored_filename, DocumentImport.content_type).where(
+                DocumentImport.id == document_id,
+                DocumentImport.household_id == household_id,
+            )
+        ).one()
+        stored_filename: str = claimed_row.stored_filename
+        content_type: str = claimed_row.content_type
         db.commit()
+    except HTTPException:
+        raise
     except SQLAlchemyError:
         db.rollback()
         raise
+    finally:
+        # Release the DB connection/session before running potentially slow OCR work.
+        db.close()
 
-    db.refresh(doc)
-    return _to_response(doc)
+    # Phase 2: Perform OCR and extraction with NO database session or transaction held open.
+    succeeded = False
+    ocr_result = None
+    doc_type = None
+    extracted = None
+    error_message: str | None = None
+
+    try:
+        check_optional_ai_provider()
+        stored_path = resolve_stored_path(household_id, stored_filename)
+        if not stored_path.exists():
+            raise FileNotFoundError("Stored document file is missing on server.")
+
+        ocr_result = extract_document_text(stored_path, content_type)
+        doc_type, _ = classify_document(ocr_result.text)
+        extracted = extract_structured_data(doc_type, ocr_result.text, ocr_result.confidence)
+        succeeded = True
+    except OcrProcessingTimeoutError:
+        logger.warning("OCR timed out for document_id=%s household_id=%s", document_id, household_id)
+        error_message = "Document OCR timed out. Please try a smaller or clearer image."
+    except OcrEngineUnavailableError:
+        logger.warning("OCR engine unavailable for document_id=%s", document_id)
+        error_message = "OCR service is currently unavailable on the server."
+    except AiProviderUnavailableError:
+        logger.warning("Optional AI provider unavailable for document_id=%s", document_id)
+        error_message = "Optional AI extraction provider is not configured or unavailable."
+    except DocumentValidationError as exc:
+        logger.warning("Document validation failed during processing document_id=%s", document_id)
+        error_message = str(exc)
+    except FileNotFoundError:
+        logger.warning("Stored file missing for document_id=%s household_id=%s", document_id, household_id)
+        error_message = "Stored document file could not be found."
+    except ValueError:
+        logger.warning("Invalid document content during processing document_id=%s", document_id)
+        error_message = "Document could not be processed due to invalid content or dimensions."
+    except Exception:
+        logger.exception("Unexpected error while processing document_id=%s", document_id)
+        error_message = "Unexpected error while processing document."
+
+    # Phase 3: Persist final processing result in a short fresh database transaction.
+    with get_session_factory()() as save_db:
+        doc = _get_doc_or_404(save_db, household_id, document_id, for_update=True)
+        if doc.is_applied:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This document import has already been confirmed and applied.",
+            )
+
+        if succeeded and ocr_result is not None and doc_type is not None and extracted is not None:
+            doc.extracted_text = ocr_result.text
+            doc.ocr_engine = ocr_result.engine
+            doc.ocr_confidence = ocr_result.confidence
+            doc.page_count = ocr_result.page_count
+            doc.document_type = doc_type.value
+            doc.extracted_data = extracted.model_dump(mode="json")
+            doc.processing_status = DocumentProcessingStatus.COMPLETED.value
+            doc.error_message = None
+        else:
+            doc.processing_status = DocumentProcessingStatus.FAILED.value
+            doc.error_message = error_message or "Unexpected error while processing document."
+
+        try:
+            save_db.commit()
+        except SQLAlchemyError:
+            save_db.rollback()
+            raise
+
+        save_db.refresh(doc)
+        return _to_response(doc)
 
 
 @router.patch("/{document_id}/classification", response_model=DocumentImportResponse)
@@ -551,20 +606,25 @@ def _apply_handwritten_list_items(
             skipped_duplicates.append(entry.name)
             continue
 
-        db.add(
-            ShoppingListItem(
-                household_id=household_id,
-                name=entry.name,
-                category=entry.category.value,
-                quantity=entry.quantity,
-                unit=entry.unit.value,
-                is_purchased=False,
-                purchased_at=None,
-                notes=entry.notes,
-            )
-        )
-        existing_pending_names.add(key)
-        added.append(entry.name)
+        try:
+            with db.begin_nested():
+                db.add(
+                    ShoppingListItem(
+                        household_id=household_id,
+                        name=entry.name,
+                        category=entry.category.value,
+                        quantity=entry.quantity,
+                        unit=entry.unit.value,
+                        is_purchased=False,
+                        purchased_at=None,
+                        notes=entry.notes,
+                    )
+                )
+                db.flush()
+            existing_pending_names.add(key)
+            added.append(entry.name)
+        except IntegrityError:
+            skipped_duplicates.append(entry.name)
 
     return {
         "workflow": "HANDWRITTEN_LIST",

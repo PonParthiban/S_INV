@@ -10,15 +10,20 @@ import { useHouseholds } from "../context/HouseholdContext";
 import { useToast } from "../context/ToastContext";
 import { getApiErrorMessage } from "../lib/api";
 import {
-  addHouseholdMember,
+  acceptInvitationById,
+  acceptInvitationByToken,
   createHousehold,
+  createHouseholdInvitation,
   deleteHousehold,
+  listHouseholdInvitations,
   listHouseholdMembers,
+  listMyInvitations,
   removeHouseholdMember,
+  revokeHouseholdInvitation,
   transferOwnership,
   updateHousehold,
 } from "../services/householdService";
-import type { HouseholdMember } from "../types/api";
+import type { HouseholdInvitation, HouseholdMember, UserInvitation } from "../types/api";
 
 export function HouseholdsPage() {
   const { user } = useAuth();
@@ -47,6 +52,12 @@ export function HouseholdsPage() {
   const [inviteEmail, setInviteEmail] = useState("");
   const [isInviting, setIsInviting] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
+  const [lastDevToken, setLastDevToken] = useState<string | null>(null);
+  const [householdInvites, setHouseholdInvites] = useState<HouseholdInvitation[]>([]);
+  const [myInvites, setMyInvites] = useState<UserInvitation[]>([]);
+  const [tokenInput, setTokenInput] = useState("");
+  const [busyInviteId, setBusyInviteId] = useState<string | null>(null);
+  const [isAcceptingToken, setIsAcceptingToken] = useState(false);
 
   const [removingMember, setRemovingMember] = useState<HouseholdMember | null>(null);
   const [isRemoving, setIsRemoving] = useState(false);
@@ -63,9 +74,41 @@ export function HouseholdsPage() {
     setRenameValue(activeHousehold?.name ?? "");
     setInviteEmail("");
     setInviteError(null);
+    setLastDevToken(null);
     setMembers([]);
     setMembersError(null);
+    setHouseholdInvites([]);
   }, [activeHousehold?.id, activeHousehold?.name]);
+
+  const loadMyInvitations = useCallback(async () => {
+    try {
+      const list = await listMyInvitations();
+      setMyInvites(list);
+    } catch {
+      // Non-fatal; keep page usable.
+    }
+  }, []);
+
+  const loadHouseholdInvitations = useCallback(async () => {
+    if (!activeHousehold || !isOwner) {
+      setHouseholdInvites([]);
+      return;
+    }
+    try {
+      const list = await listHouseholdInvitations(activeHousehold.id);
+      setHouseholdInvites(list);
+    } catch {
+      setHouseholdInvites([]);
+    }
+  }, [activeHousehold, isOwner]);
+
+  useEffect(() => {
+    void loadMyInvitations();
+  }, [loadMyInvitations]);
+
+  useEffect(() => {
+    void loadHouseholdInvitations();
+  }, [loadHouseholdInvitations]);
 
   const loadMembers = useCallback(async () => {
     const requestId = ++membersRequestRef.current;
@@ -138,15 +181,62 @@ export function HouseholdsPage() {
     if (!trimmed) return;
     setIsInviting(true);
     setInviteError(null);
+    setLastDevToken(null);
     try {
-      const added = await addHouseholdMember(activeHousehold.id, trimmed);
+      const invite = await createHouseholdInvitation(activeHousehold.id, trimmed);
       setInviteEmail("");
-      toast.success(`Added ${added.full_name} to ${activeHousehold.name}.`);
-      await loadMembers();
+      setLastDevToken(invite.dev_invitation_token ?? null);
+      toast.success(
+        `Invitation created for ${invite.email}. Email delivery is not configured; invitee can accept in-app or via token.`,
+      );
+      await loadHouseholdInvitations();
     } catch (err) {
-      setInviteError(getApiErrorMessage(err, "Unable to add member."));
+      setInviteError(getApiErrorMessage(err, "Unable to create invitation."));
     } finally {
       setIsInviting(false);
+    }
+  };
+
+  const handleRevokeInvitation = async (invite: HouseholdInvitation) => {
+    setBusyInviteId(invite.id);
+    try {
+      await revokeHouseholdInvitation(invite.id);
+      toast.success(`Revoked invitation for ${invite.email}.`);
+      await loadHouseholdInvitations();
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Unable to revoke invitation."));
+    } finally {
+      setBusyInviteId(null);
+    }
+  };
+
+  const handleAcceptMyInvitation = async (invite: UserInvitation) => {
+    setBusyInviteId(invite.id);
+    try {
+      const joined = await acceptInvitationById(invite.id);
+      toast.success(`Joined "${joined.name}".`);
+      await Promise.all([refreshHouseholds(joined.id), loadMyInvitations()]);
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Unable to accept invitation."));
+    } finally {
+      setBusyInviteId(null);
+    }
+  };
+
+  const handleAcceptByToken = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = tokenInput.trim();
+    if (!trimmed) return;
+    setIsAcceptingToken(true);
+    try {
+      const joined = await acceptInvitationByToken(trimmed);
+      setTokenInput("");
+      toast.success(`Joined "${joined.name}".`);
+      await Promise.all([refreshHouseholds(joined.id), loadMyInvitations()]);
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Unable to accept invitation token."));
+    } finally {
+      setIsAcceptingToken(false);
     }
   };
 
@@ -217,6 +307,62 @@ export function HouseholdsPage() {
       </header>
 
       {error && <ErrorBanner message={error} onRetry={() => void refreshHouseholds()} />}
+
+      {/* Pending Invitations addressed to current user */}
+      {(myInvites.length > 0 || households.length === 0) && (
+        <section className="space-y-3 rounded-2xl border border-emerald-200/80 bg-emerald-50/40 p-5">
+          <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h2 className="text-base font-semibold text-stone-900">Your invitations</h2>
+              <p className="text-xs text-stone-600">
+                Accept a pending household invitation or paste an invitation token.
+              </p>
+            </div>
+          </div>
+          {myInvites.length > 0 && (
+            <ul className="space-y-2">
+              {myInvites.map((invite) => (
+                <li
+                  key={invite.id}
+                  className="flex flex-col gap-2 rounded-xl border border-emerald-200 bg-white p-3.5 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div>
+                    <p className="text-sm font-semibold text-stone-900">{invite.household_name}</p>
+                    <p className="text-xs text-stone-500">
+                      Expires {new Date(invite.expires_at).toLocaleString()}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busyInviteId === invite.id}
+                    onClick={() => void handleAcceptMyInvitation(invite)}
+                    className="inline-flex h-9 items-center justify-center rounded-lg bg-emerald-700 px-4 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                  >
+                    {busyInviteId === invite.id ? "Joining…" : "Accept invitation"}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <form onSubmit={handleAcceptByToken} className="flex flex-col gap-2 sm:flex-row">
+            <input
+              type="text"
+              aria-label="Invitation token"
+              value={tokenInput}
+              onChange={(event) => setTokenInput(event.target.value)}
+              placeholder="Paste invitation token…"
+              className="h-10 flex-1 rounded-xl border border-stone-200 bg-white px-3.5 text-sm text-stone-900 placeholder:text-stone-400 focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={isAcceptingToken || !tokenInput.trim()}
+              className="inline-flex h-10 items-center justify-center rounded-xl bg-stone-900 px-4 text-sm font-semibold text-white hover:bg-stone-800 disabled:opacity-40"
+            >
+              {isAcceptingToken ? "Accepting…" : "Join with token"}
+            </button>
+          </form>
+        </section>
+      )}
 
       {isLoading && households.length === 0 ? (
         <LoadingSpinner label="Loading households…" />
@@ -347,10 +493,10 @@ export function HouseholdsPage() {
                       <input
                         type="email"
                         required
-                        aria-label="Member email"
+                        aria-label="Invite email"
                         value={inviteEmail}
                         onChange={(event) => setInviteEmail(event.target.value)}
-                        placeholder="Add registered user by email…"
+                        placeholder="Invite member by email…"
                         className="h-10 flex-1 rounded-xl border border-stone-200 bg-stone-50 px-3.5 text-sm text-stone-900 placeholder:text-stone-400 focus:border-emerald-600 focus:bg-white focus:ring-2 focus:ring-emerald-600/20 focus:outline-none"
                       />
                       <button
@@ -358,15 +504,63 @@ export function HouseholdsPage() {
                         disabled={isInviting}
                         className="inline-flex h-10 items-center justify-center rounded-xl bg-emerald-700 px-4 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
                       >
-                        {isInviting ? "Adding…" : "Add member"}
+                        {isInviting ? "Inviting…" : "Send invite"}
                       </button>
                     </div>
+                    <p className="text-[11px] text-stone-500">
+                      Invitees must sign in with that email and explicitly accept before joining.
+                      Email delivery is not configured in this build.
+                    </p>
+                    {lastDevToken && (
+                      <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                        <p className="font-semibold">Development invitation token (email not sent):</p>
+                        <code className="mt-1 block break-all font-mono text-[11px] select-all">
+                          {lastDevToken}
+                        </code>
+                      </div>
+                    )}
                     {inviteError && (
                       <p role="alert" className="text-xs font-medium text-rose-700">
                         {inviteError}
                       </p>
                     )}
                   </form>
+                )}
+
+                {isOwner && householdInvites.filter((i) => i.status === "PENDING").length > 0 && (
+                  <div className="mt-4 border-t border-stone-100 pt-4">
+                    <h3 className="mb-2 text-xs font-semibold tracking-wider text-stone-400 uppercase">
+                      Pending invitations
+                    </h3>
+                    <ul className="space-y-2">
+                      {householdInvites
+                        .filter((i) => i.status === "PENDING")
+                        .map((invite) => (
+                          <li
+                            key={invite.id}
+                            className="flex flex-col gap-2 rounded-xl bg-stone-50 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+                          >
+                            <div className="min-w-0">
+                              <p className="truncate text-xs font-semibold text-stone-900">
+                                {invite.email}
+                              </p>
+                              <p className="text-[11px] text-stone-500">
+                                {invite.status} · expires{" "}
+                                {new Date(invite.expires_at).toLocaleString()}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={busyInviteId === invite.id}
+                              onClick={() => void handleRevokeInvitation(invite)}
+                              className="rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                            >
+                              {busyInviteId === invite.id ? "Revoking…" : "Revoke"}
+                            </button>
+                          </li>
+                        ))}
+                    </ul>
+                  </div>
                 )}
 
                 <div className="mt-4">

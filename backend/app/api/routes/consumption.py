@@ -48,6 +48,7 @@ from app.services.consumption_intelligence import (
     generate_household_predictions,
     generate_suggestions_for_household,
     get_household_analytics,
+    get_persisted_household_predictions,
 )
 
 router = APIRouter(
@@ -419,7 +420,20 @@ def get_consumption_analytics_endpoint(
 @router.get("/predictions", response_model=ConsumptionPredictionsResponse)
 def get_consumption_predictions_endpoint(
     household_id: uuid.UUID,
-    refresh: bool = Query(default=True),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ConsumptionPredictionsResponse:
+    require_household_membership(household_id, db, current_user)
+    as_of_date, forecasts = get_persisted_household_predictions(db, household_id=household_id)
+    return ConsumptionPredictionsResponse(
+        as_of_date=as_of_date,
+        items=[_to_intelligence_response(item) for item in forecasts],
+    )
+
+
+@router.post("/predictions/refresh", response_model=ConsumptionPredictionsResponse)
+def refresh_consumption_predictions_endpoint(
+    household_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ConsumptionPredictionsResponse:
@@ -428,7 +442,7 @@ def get_consumption_predictions_endpoint(
     forecasts = generate_household_predictions(
         db,
         household_id=household_id,
-        persist=refresh,
+        persist=True,
         as_of_date=today,
     )
     return ConsumptionPredictionsResponse(

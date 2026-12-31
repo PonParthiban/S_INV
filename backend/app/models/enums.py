@@ -6,6 +6,13 @@ class HouseholdRole(str, Enum):
     MEMBER = "MEMBER"
 
 
+class InvitationStatus(str, Enum):
+    PENDING = "PENDING"
+    ACCEPTED = "ACCEPTED"
+    REVOKED = "REVOKED"
+    EXPIRED = "EXPIRED"
+
+
 class ItemCategory(str, Enum):
     GRAINS = "Grains"
     DAIRY = "Dairy"
@@ -68,6 +75,7 @@ class SuggestionStatus(str, Enum):
 
 
 ALLOWED_ROLES: tuple[str, ...] = tuple(role.value for role in HouseholdRole)
+ALLOWED_INVITATION_STATUSES: tuple[str, ...] = tuple(s.value for s in InvitationStatus)
 ALLOWED_CATEGORIES: tuple[str, ...] = tuple(category.value for category in ItemCategory)
 ALLOWED_UNITS: tuple[str, ...] = tuple(unit.value for unit in ItemUnit)
 ALLOWED_NOTIFICATION_TYPES: tuple[str, ...] = tuple(t.value for t in NotificationType)

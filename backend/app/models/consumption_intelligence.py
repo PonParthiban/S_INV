@@ -17,6 +17,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -61,6 +62,15 @@ class ConsumptionPrediction(Base):
         ),
         Index("ix_consumption_predictions_household_date", "household_id", "prediction_date"),
         Index("ix_consumption_predictions_household_item", "household_id", "inventory_item_id"),
+        Index(
+            "uq_consumption_predictions_hh_item_date",
+            "household_id",
+            "inventory_item_id",
+            "prediction_date",
+            unique=True,
+            postgresql_where=text("inventory_item_id IS NOT NULL"),
+            sqlite_where=text("inventory_item_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)

@@ -1,6 +1,8 @@
 from io import BytesIO
+import logging
 from pathlib import Path, PurePath
 import re
+import shutil
 import uuid
 
 from fastapi import UploadFile
@@ -9,6 +11,8 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
 from app.core.config import get_settings
+
+logger = logging.getLogger(__name__)
 
 ALLOWED_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".pdf"})
 ALLOWED_MIME_TYPES = {
@@ -313,3 +317,81 @@ def delete_document_file(household_id: uuid.UUID, stored_filename: str) -> None:
         path.unlink(missing_ok=True)
     except DocumentValidationError:
         pass
+
+
+def delete_household_upload_dir(household_id: uuid.UUID) -> bool:
+    """Safely remove a household's upload directory after DB deletion commits.
+
+    Never creates missing directories, refuses to traverse symlinks or escape
+    the configured storage root, and logs filesystem errors without raising so
+    a committed database deletion is never corrupted.
+    """
+    if not isinstance(household_id, uuid.UUID):
+        logger.warning("Refusing household upload cleanup for non-UUID identifier")
+        return False
+
+    try:
+        root = Path(get_settings().document_storage_dir).resolve()
+        candidate = root / str(household_id)
+
+        if not root.exists():
+            return True
+        if candidate.is_symlink():
+            logger.warning(
+                "Refusing to delete symlinked upload directory for household_id=%s",
+                household_id,
+            )
+            return False
+
+        target = candidate.resolve()
+        if target == root:
+            logger.warning("Refusing to delete storage root for household_id=%s", household_id)
+            return False
+        target.relative_to(root)
+
+        if not target.exists():
+            return True
+        if not target.is_dir():
+            logger.warning(
+                "Expected directory at household upload path for household_id=%s; skipping",
+                household_id,
+            )
+            return False
+
+        shutil.rmtree(target)
+        return True
+    except ValueError:
+        logger.warning(
+            "Path traversal guard blocked upload cleanup for household_id=%s",
+            household_id,
+        )
+        return False
+    except OSError:
+        logger.exception(
+            "Failed to clean up uploaded files for deleted household_id=%s",
+            household_id,
+        )
+        return False
+
+
+def cleanup_orphaned_household_upload_dirs(existing_household_ids: set[uuid.UUID]) -> list[str]:
+    """Remove UUID-named upload directories whose household no longer exists in the DB.
+
+    Intended for maintenance sweeps to recover files orphaned if the process
+    crashed between database commit and post-commit directory cleanup.
+    """
+    root = Path(get_settings().document_storage_dir).resolve()
+    if not root.exists() or not root.is_dir():
+        return []
+
+    removed: list[str] = []
+    for entry in root.iterdir():
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            dir_uuid = uuid.UUID(entry.name)
+        except ValueError:
+            continue
+        if dir_uuid not in existing_household_ids and delete_household_upload_dir(dir_uuid):
+            removed.append(str(dir_uuid))
+    return removed

@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     Uuid,
     false,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -41,6 +42,14 @@ class ShoppingListItem(TimestampMixin, Base):
         Index("ix_shopping_list_items_household_purchased", "household_id", "is_purchased"),
         Index("ix_shopping_list_items_household_category", "household_id", "category"),
         Index("ix_shopping_list_items_household_created_at", "household_id", "created_at"),
+        Index(
+            "uq_shopping_list_items_pending_hh_lower_name",
+            "household_id",
+            text("lower(name)"),
+            unique=True,
+            postgresql_where=text("is_purchased = false"),
+            sqlite_where=text("is_purchased = 0"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)

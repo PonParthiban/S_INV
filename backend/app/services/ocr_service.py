@@ -8,9 +8,12 @@ Engine selection:
   supporting word-level confidence scores. No LLM is required.
 """
 from dataclasses import dataclass
+import logging
 import math
+import os
 from pathlib import Path
 import shutil
+import threading
 
 from PIL import Image, ImageFilter, ImageOps
 from pypdf import PdfReader
@@ -21,8 +24,14 @@ from pytesseract import Output
 from app.core.config import get_settings
 from app.services.document_storage import DocumentValidationError, validate_image_dimensions
 
+logger = logging.getLogger(__name__)
+
 _MIN_PDF_TEXT_CHARS = 20
 _MIN_IMAGE_WIDTH = 1200
+
+_tesseract_lock = threading.Lock()
+_tesseract_configured_setting: str | None = None
+_tesseract_resolved_path: str | None = None
 
 
 class OcrEngineUnavailableError(RuntimeError):
@@ -75,15 +84,16 @@ def preprocess_image(image: Image.Image) -> Image.Image:
     return denoised
 
 
-def _configure_tesseract() -> str:
-    configured = get_settings().tesseract_cmd.strip()
+def resolve_tesseract_executable(tesseract_cmd: str = "") -> str:
+    """Resolve and validate the Tesseract executable path without mutating global state."""
+    configured = tesseract_cmd.strip()
     if configured:
-        if not Path(configured).exists():
+        candidate = Path(configured)
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
             raise OcrEngineUnavailableError(
                 "Configured Tesseract OCR binary could not be found on the server."
             )
-        pytesseract.pytesseract.tesseract_cmd = configured
-        return configured
+        return str(candidate)
 
     detected = shutil.which("tesseract")
     if not detected:
@@ -91,15 +101,57 @@ def _configure_tesseract() -> str:
             "Tesseract OCR is not installed on this server. Install 'tesseract-ocr' "
             "or run via Docker Compose to scan images and scanned PDFs."
         )
-    pytesseract.pytesseract.tesseract_cmd = detected
     return detected
 
 
-def is_tesseract_available() -> bool:
+def configure_tesseract_once(tesseract_cmd: str | None = None) -> str | None:
+    """Configure pytesseract's executable path once during application startup."""
+    global _tesseract_configured_setting, _tesseract_resolved_path
+    setting_value = (
+        get_settings().tesseract_cmd.strip()
+        if tesseract_cmd is None
+        else tesseract_cmd.strip()
+    )
+    with _tesseract_lock:
+        if _tesseract_configured_setting == setting_value and _tesseract_resolved_path is not None:
+            return _tesseract_resolved_path
+        try:
+            resolved = resolve_tesseract_executable(setting_value)
+        except OcrEngineUnavailableError:
+            _tesseract_configured_setting = None
+            _tesseract_resolved_path = None
+            logger.warning("Tesseract OCR executable is not available at startup")
+            return None
+
+        # Set process-global pytesseract command strictly once at startup (under lock).
+        pytesseract.pytesseract.tesseract_cmd = resolved
+        _tesseract_configured_setting = setting_value
+        _tesseract_resolved_path = resolved
+        return resolved
+
+
+def reset_tesseract_configuration() -> None:
+    """Clear cached startup Tesseract configuration (intended for tests)."""
+    global _tesseract_configured_setting, _tesseract_resolved_path
+    with _tesseract_lock:
+        _tesseract_configured_setting = None
+        _tesseract_resolved_path = None
+
+
+def _configure_tesseract() -> str:
+    """Return the validated Tesseract path without mutating process-global state."""
     configured = get_settings().tesseract_cmd.strip()
-    if configured:
-        return Path(configured).exists()
-    return shutil.which("tesseract") is not None
+    if _tesseract_resolved_path is not None and _tesseract_configured_setting == configured:
+        return _tesseract_resolved_path
+    return resolve_tesseract_executable(configured)
+
+
+def is_tesseract_available() -> bool:
+    try:
+        resolve_tesseract_executable(get_settings().tesseract_cmd)
+        return True
+    except OcrEngineUnavailableError:
+        return False
 
 
 def run_tesseract_ocr(image: Image.Image) -> tuple[str, float | None]:

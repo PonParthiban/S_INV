@@ -36,6 +36,11 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     expires_in: int
+    csrf_token: str | None = None
+
+
+class LogoutAllResponse(BaseModel):
+    revoked_sessions: int
 
 
 class UserResponse(BaseModel):

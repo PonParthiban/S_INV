@@ -2,13 +2,18 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import type { ReactNode } from "react";
 
 import {
-  TOKEN_STORAGE_KEY,
-  getStoredToken,
+  AUTH_EVENT_STORAGE_KEY,
+  broadcastAuthEvent,
+  clearLegacyStoredToken,
+  clearSessionTokens,
+  getCsrfToken,
+  refreshAccessToken,
+  setAccessToken,
+  setCsrfToken,
   setStoredHouseholdId,
-  setStoredToken,
   setUnauthorizedHandler,
 } from "../lib/api";
-import { fetchCurrentUser, loginUser, registerUser } from "../services/authService";
+import { fetchCurrentUser, loginUser, logoutUser, registerUser } from "../services/authService";
 import type { User } from "../types/api";
 
 interface AuthContextValue {
@@ -24,56 +29,72 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(() => Boolean(getStoredToken()));
+  const [isLoading, setIsLoading] = useState<boolean>(true);
   const syncRequestRef = useRef(0);
 
-  const clearSession = useCallback(() => {
+  const clearSessionState = useCallback(() => {
     syncRequestRef.current += 1;
-    setStoredToken(null);
+    clearSessionTokens();
     setStoredHouseholdId(null);
     setUser(null);
   }, []);
 
   const logout = useCallback(() => {
-    clearSession();
-  }, [clearSession]);
+    // Capture CSRF token before clearing in-memory session state so the async request includes it.
+    const csrfToken = getCsrfToken();
+    void logoutUser(csrfToken).catch(() => {
+      // Ignore network/401 errors during logout; always clear client state.
+    });
+    clearSessionState();
+    broadcastAuthEvent("logout");
+  }, [clearSessionState]);
 
-  const syncUserFromStorage = useCallback(() => {
+  const restoreSession = useCallback(async () => {
     const requestId = ++syncRequestRef.current;
-    const token = getStoredToken();
-    if (!token) {
-      setStoredHouseholdId(null);
+    clearLegacyStoredToken();
+
+    // Only attempt silent refresh if a CSRF cookie is present on the app origin,
+    // or if we want to probe the HttpOnly refresh cookie once across reloads.
+    if (!getCsrfToken()) {
       setUser(null);
       setIsLoading(false);
       return;
     }
 
     setIsLoading(true);
-    fetchCurrentUser()
-      .then((profile) => {
-        if (syncRequestRef.current !== requestId) return;
-        setUser((prev) => {
-          if (prev && prev.id !== profile.id) {
-            setStoredHouseholdId(null);
-          }
-          return profile;
-        });
-      })
-      .catch(() => {
-        if (syncRequestRef.current !== requestId) return;
-        setStoredToken(null);
+    try {
+      const token = await refreshAccessToken();
+      if (syncRequestRef.current !== requestId) return;
+      if (!token) {
+        clearSessionTokens();
         setStoredHouseholdId(null);
         setUser(null);
-      })
-      .finally(() => {
-        if (syncRequestRef.current !== requestId) return;
-        setIsLoading(false);
+        return;
+      }
+      const profile = await fetchCurrentUser();
+      if (syncRequestRef.current !== requestId) return;
+      setUser((prev) => {
+        if (prev && prev.id !== profile.id) {
+          setStoredHouseholdId(null);
+        }
+        return profile;
       });
+    } catch {
+      if (syncRequestRef.current !== requestId) return;
+      clearSessionTokens();
+      setStoredHouseholdId(null);
+      setUser(null);
+    } finally {
+      if (syncRequestRef.current === requestId) {
+        setIsLoading(false);
+      }
+    }
   }, []);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
       syncRequestRef.current += 1;
+      clearSessionTokens();
       setStoredHouseholdId(null);
       setUser(null);
     });
@@ -81,36 +102,40 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    syncUserFromStorage();
-  }, [syncUserFromStorage]);
+    void restoreSession();
+  }, [restoreSession]);
 
   useEffect(() => {
     const handleStorageChange = (event: StorageEvent) => {
-      if (event.key !== null && event.key !== TOKEN_STORAGE_KEY) return;
-      if (event.key === TOKEN_STORAGE_KEY && event.newValue === event.oldValue) return;
-      // Clear stale user/household immediately so UI cannot submit requests with a different tab's token.
-      setStoredHouseholdId(null);
-      setUser(null);
-      syncUserFromStorage();
+      if (event.key !== AUTH_EVENT_STORAGE_KEY || !event.newValue) return;
+      if (event.newValue.startsWith("logout:")) {
+        clearSessionState();
+      } else if (event.newValue.startsWith("login:")) {
+        void restoreSession();
+      }
     };
 
     window.addEventListener("storage", handleStorageChange);
     return () => window.removeEventListener("storage", handleStorageChange);
-  }, [syncUserFromStorage]);
+  }, [clearSessionState, restoreSession]);
 
   const login = useCallback(async (email: string, password: string) => {
     const requestId = ++syncRequestRef.current;
     const tokenResponse = await loginUser({ email, password });
     setStoredHouseholdId(null);
-    setStoredToken(tokenResponse.access_token);
+    setAccessToken(tokenResponse.access_token);
+    if (tokenResponse.csrf_token) {
+      setCsrfToken(tokenResponse.csrf_token);
+    }
     try {
       const profile = await fetchCurrentUser();
       if (syncRequestRef.current === requestId) {
         setUser(profile);
+        broadcastAuthEvent("login");
       }
     } catch (error) {
       if (syncRequestRef.current === requestId) {
-        setStoredToken(null);
+        clearSessionTokens();
         setStoredHouseholdId(null);
         setUser(null);
       }
