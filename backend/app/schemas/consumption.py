@@ -6,10 +6,12 @@ import uuid
 from pydantic import BaseModel, Field, field_validator
 
 from app.models.enums import (
+    ConsumptionSource,
     ConsumptionTrend,
     ItemCategory,
     ItemUnit,
     PredictionConfidence,
+    SuggestionRejectReason,
     SuggestionStatus,
 )
 
@@ -51,8 +53,11 @@ class ConsumptionCreateRequest(BaseModel):
     )
     consumed_at: datetime | None = None
     notes: str | None = Field(default=None, max_length=500)
+    reject_reason: SuggestionRejectReason | None = None
+    reject_note: str | None = Field(default=None, max_length=500)
 
     _strip_notes = field_validator("notes", mode="before")(_strip_optional)
+    _strip_reject_note = field_validator("reject_note", mode="before")(_strip_optional)
 
 
 class ConsumptionRecordResponse(BaseModel):
@@ -65,6 +70,7 @@ class ConsumptionRecordResponse(BaseModel):
     quantity_consumed: Decimal
     unit: ItemUnit
     consumed_at: datetime
+    source: ConsumptionSource = ConsumptionSource.MANUAL
     notes: str | None
     created_at: datetime
 
@@ -118,6 +124,10 @@ class ItemIntelligenceResponse(BaseModel):
     confidence_reason: str
     current_stock: Decimal | None
     estimated_days_remaining: float | None
+    estimated_depletion_date: date | None = None
+    days_since_last_consumption: int | None = None
+    inactive_detected: bool = False
+    outliers_excluded_count: int = 0
     pattern_label: str
 
 
@@ -133,7 +143,31 @@ class ConsumptionAnalyticsResponse(BaseModel):
 
 class ConsumptionPredictionsResponse(BaseModel):
     as_of_date: date
+    generated_at: datetime | None = None
     items: list[ItemIntelligenceResponse]
+
+
+class ConsumptionTrendBucket(BaseModel):
+    label: str
+    start_date: date
+    end_date: date
+    actual_quantity: Decimal
+    predicted_quantity: Decimal | None = None
+
+
+class ConsumptionTrendSeries(BaseModel):
+    inventory_item_id: uuid.UUID | None
+    item_name: str
+    unit: ItemUnit
+    confidence: PredictionConfidence
+    inactive_detected: bool = False
+    buckets: list[ConsumptionTrendBucket]
+
+
+class ConsumptionTrendsResponse(BaseModel):
+    period: AnalyticsPeriod
+    as_of_date: date
+    series: list[ConsumptionTrendSeries]
 
 
 class PredictionHistoryRecordResponse(BaseModel):
@@ -190,6 +224,8 @@ class ConsumptionSuggestionResponse(BaseModel):
     status: SuggestionStatus
     confidence: PredictionConfidence
     message: str
+    reject_reason: SuggestionRejectReason | None = None
+    reject_note: str | None = None
     responded_at: datetime | None
     created_at: datetime
     updated_at: datetime
@@ -206,8 +242,11 @@ class SuggestionRespondRequest(BaseModel):
     )
     consumed_at: datetime | None = None
     notes: str | None = Field(default=None, max_length=500)
+    reject_reason: SuggestionRejectReason | None = None
+    reject_note: str | None = Field(default=None, max_length=500)
 
     _strip_notes = field_validator("notes", mode="before")(_strip_optional)
+    _strip_reject_note = field_validator("reject_note", mode="before")(_strip_optional)
 
 
 class SuggestionRespondResponse(BaseModel):

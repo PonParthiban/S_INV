@@ -170,6 +170,8 @@ export interface ShoppingListItem {
   unit: ItemUnit;
   is_purchased: boolean;
   purchased_at: string | null;
+  restocked_at?: string | null;
+  restocked_inventory_item_id?: string | null;
   notes: string | null;
   created_at: string;
   updated_at: string;
@@ -211,6 +213,8 @@ export interface ShoppingListSummary {
 
 export type ConsumptionSortBy = "consumed_at" | "item_name" | "quantity_consumed" | "created_at";
 
+export type ConsumptionSource = "MANUAL" | "SUGGESTION" | "QUICK_ADJUST" | "STOCK_AUDIT";
+
 export interface ConsumptionRecord {
   id: string;
   household_id: string;
@@ -221,6 +225,7 @@ export interface ConsumptionRecord {
   quantity_consumed: string;
   unit: ItemUnit;
   consumed_at: string;
+  source?: ConsumptionSource;
   notes: string | null;
   created_at: string;
 }
@@ -234,6 +239,21 @@ export type ConsumptionTrend = "INCREASING" | "DECREASING" | "STABLE" | "INSUFFI
 export type SuggestionStatus = "PENDING" | "CONFIRMED" | "EDITED" | "REJECTED" | "IGNORED";
 
 export type SuggestionAction = "CONFIRM" | "EDIT" | "REJECT" | "IGNORE";
+
+export type SuggestionRejectReason =
+  | "TOO_HIGH"
+  | "TOO_LOW"
+  | "NOT_CONSUMED"
+  | "SPOILED_DISCARDED"
+  | "TRANSFERRED"
+  | "OTHER";
+
+export type StockAuditReason =
+  | "CONSUMED"
+  | "SPOILED_EXPIRED"
+  | "TRANSFERRED"
+  | "MEASUREMENT_CORRECTION"
+  | "UNKNOWN_OTHER";
 
 export interface ItemIntelligence {
   inventory_item_id: string | null;
@@ -262,6 +282,10 @@ export interface ItemIntelligence {
   confidence_reason: string;
   current_stock: string | null;
   estimated_days_remaining: number | null;
+  estimated_depletion_date?: string | null;
+  days_since_last_consumption?: number | null;
+  inactive_detected?: boolean;
+  outliers_excluded_count?: number;
   pattern_label: string;
 }
 
@@ -277,7 +301,31 @@ export interface ConsumptionAnalyticsResponse {
 
 export interface ConsumptionPredictionsResponse {
   as_of_date: string;
+  generated_at?: string | null;
   items: ItemIntelligence[];
+}
+
+export interface ConsumptionTrendBucket {
+  label: string;
+  start_date: string;
+  end_date: string;
+  actual_quantity: string;
+  predicted_quantity: string | null;
+}
+
+export interface ConsumptionTrendSeries {
+  inventory_item_id: string | null;
+  item_name: string;
+  unit: ItemUnit;
+  confidence: PredictionConfidence;
+  inactive_detected: boolean;
+  buckets: ConsumptionTrendBucket[];
+}
+
+export interface ConsumptionTrendsResponse {
+  period: AnalyticsPeriod;
+  as_of_date: string;
+  series: ConsumptionTrendSeries[];
 }
 
 export interface PredictionAccuracySummary {
@@ -334,6 +382,8 @@ export interface ConsumptionSuggestion {
   status: SuggestionStatus;
   confidence: PredictionConfidence;
   message: string;
+  reject_reason?: SuggestionRejectReason | null;
+  reject_note?: string | null;
   responded_at: string | null;
   created_at: string;
   updated_at: string;
@@ -344,6 +394,36 @@ export interface SuggestionRespondPayload {
   quantity_consumed?: string;
   consumed_at?: string;
   notes?: string | null;
+  reject_reason?: SuggestionRejectReason | null;
+  reject_note?: string | null;
+}
+
+export interface StockAuditPayload {
+  physical_quantity: string;
+  reason: StockAuditReason;
+  notes?: string | null;
+}
+
+export interface StockAuditRecord {
+  id: string;
+  household_id: string;
+  inventory_item_id: string | null;
+  audited_by: string | null;
+  consumption_record_id: string | null;
+  item_name: string;
+  unit: ItemUnit;
+  recorded_quantity: string;
+  physical_quantity: string;
+  difference: string;
+  reason: StockAuditReason;
+  notes: string | null;
+  audited_at: string;
+}
+
+export interface StockAuditResponse {
+  audit: StockAuditRecord;
+  inventory_item: InventoryItem;
+  consumption_record: ConsumptionRecord | null;
 }
 
 export interface SuggestionRespondResponse {
@@ -391,7 +471,7 @@ export interface ConsumptionSummary {
   top_items: TopConsumedItem[];
 }
 
-export type NotificationType = "EXPIRY" | "LOW_STOCK" | "OUT_OF_STOCK";
+export type NotificationType = "EXPIRY" | "LOW_STOCK" | "OUT_OF_STOCK" | "PREDICTED_DEPLETION";
 
 export interface NotificationItem {
   id: string;
@@ -527,4 +607,84 @@ export interface DocumentConfirmPayload {
 export interface DocumentConfirmResponse {
   document: DocumentImport;
   summary: Record<string, unknown>;
+}
+
+export interface MoveToInventoryPayload {
+  action: "increase" | "create";
+  inventory_item_id?: string | null;
+  name?: string;
+  category?: ItemCategory;
+  quantity?: string;
+  unit?: ItemUnit;
+  minimum_stock?: string;
+  expiry_date?: string | null;
+}
+
+export interface MoveToInventoryResponse {
+  action: "increase" | "create";
+  shopping_item: ShoppingListItem;
+  inventory_item: InventoryItem;
+}
+
+export interface ReceiptPrice {
+  id: string;
+  household_id: string;
+  document_import_id: string;
+  inventory_item_id: string | null;
+  item_name: string;
+  store_name: string | null;
+  purchase_date: string | null;
+  quantity: string | null;
+  unit: string | null;
+  unit_price: string | null;
+  line_total: string | null;
+  created_at: string;
+}
+
+export interface ReceiptPriceListResponse {
+  items: ReceiptPrice[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export interface StoreSpendSummary {
+  store_name: string;
+  record_count: number;
+  total_spend: string;
+}
+
+export interface PriceSummary {
+  total_records: number;
+  distinct_items: number;
+  distinct_stores: number;
+  total_spend: string;
+  top_stores: StoreSpendSummary[];
+  latest_purchases: ReceiptPrice[];
+}
+
+export interface ItemPriceStats {
+  record_count: number;
+  min_unit_price: string | null;
+  max_unit_price: string | null;
+  avg_unit_price: string | null;
+  latest_unit_price: string | null;
+  latest_purchase_date: string | null;
+  latest_store_name: string | null;
+}
+
+export interface ItemPriceHistoryResponse {
+  item_name: string;
+  stats: ItemPriceStats;
+  entries: ReceiptPrice[];
+}
+
+export interface PriceQueryParams {
+  search?: string;
+  store_name?: string;
+  start_date?: string;
+  end_date?: string;
+  page?: number;
+  page_size?: number;
 }

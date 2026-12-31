@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { EmptyState, ErrorBanner, LoadingSpinner } from "../components/EmptyState";
@@ -36,6 +36,7 @@ import type {
 export function ConsumptionPage() {
   const { activeHousehold, isLoading: householdLoading } = useHouseholds();
   const toast = useToast();
+  const [searchParams] = useSearchParams();
 
   const [searchInput, setSearchInput] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
@@ -52,7 +53,9 @@ export function ConsumptionPage() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<"history" | "intelligence">("history");
+  const [activeTab, setActiveTab] = useState<"history" | "intelligence">(() =>
+    searchParams.get("tab") === "intelligence" ? "intelligence" : "history",
+  );
   const [intelligenceRefresh, setIntelligenceRefresh] = useState(0);
   const [modalOpen, setModalOpen] = useState(false);
   const [deletingRecord, setDeletingRecord] = useState<ConsumptionRecord | null>(null);

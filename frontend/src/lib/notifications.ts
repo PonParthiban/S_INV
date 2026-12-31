@@ -24,6 +24,14 @@ export function getNotificationStyle(notification: NotificationItem): Notificati
       borderClass: "border-l-yellow-500",
     };
   }
+  if (notification.type === "PREDICTED_DEPLETION") {
+    return {
+      label: "Running out soon",
+      badgeClass: "bg-sky-50 text-sky-800 ring-sky-200/90",
+      dotClass: "bg-sky-600",
+      borderClass: "border-l-sky-500",
+    };
+  }
   const isExpired = notification.title.toLowerCase().includes("expired");
   if (isExpired) {
     return {
@@ -42,6 +50,9 @@ export function getNotificationStyle(notification: NotificationItem): Notificati
 }
 
 export function getNotificationInventoryLink(notification: NotificationItem): string {
+  if (notification.type === "PREDICTED_DEPLETION") {
+    return "/consumption?tab=intelligence";
+  }
   if (notification.type === "OUT_OF_STOCK" || notification.type === "LOW_STOCK") {
     return "/inventory?low_stock=true";
   }

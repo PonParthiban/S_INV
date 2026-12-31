@@ -3,7 +3,15 @@ import { Link } from "react-router-dom";
 
 import { EmptyState, ErrorBanner, LoadingSpinner } from "../components/EmptyState";
 import { ExpiryBadge } from "../components/ExpiryBadge";
-import { HouseholdsIcon, InventoryIcon, PlusIcon } from "../components/Icons";
+import {
+  ActivityIcon,
+  HouseholdsIcon,
+  InventoryIcon,
+  PlusIcon,
+  ReceiptIcon,
+  ScanIcon,
+  ShoppingCartIcon,
+} from "../components/Icons";
 import { StockBadge } from "../components/StockBadge";
 import { useHouseholds } from "../context/HouseholdContext";
 import { getApiErrorMessage } from "../lib/api";
@@ -13,15 +21,29 @@ import {
   formatQuantity,
   formatRelativeTime,
 } from "../lib/format";
+import {
+  getConsumptionPredictions,
+  listConsumptionSuggestions,
+} from "../services/consumptionService";
 import { getExpirySummary, getInventorySummary } from "../services/inventoryService";
+import { getShoppingListSummary } from "../services/shoppingListService";
 import { CATEGORIES } from "../types/api";
-import type { ExpirySummary, InventorySummary } from "../types/api";
+import type {
+  ConsumptionSuggestion,
+  ExpirySummary,
+  InventorySummary,
+  ItemIntelligence,
+  ShoppingListSummary,
+} from "../types/api";
 
 export function DashboardPage() {
   const { activeHousehold, isLoading: householdLoading, error: householdError, refreshHouseholds } =
     useHouseholds();
   const [summary, setSummary] = useState<InventorySummary | null>(null);
   const [expirySummary, setExpirySummary] = useState<ExpirySummary | null>(null);
+  const [shoppingSummary, setShoppingSummary] = useState<ShoppingListSummary | null>(null);
+  const [pendingSuggestions, setPendingSuggestions] = useState<ConsumptionSuggestion[]>([]);
+  const [runOutSoon, setRunOutSoon] = useState<ItemIntelligence[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -30,17 +52,32 @@ export function DashboardPage() {
       if (!activeHousehold) {
         setSummary(null);
         setExpirySummary(null);
+        setShoppingSummary(null);
+        setPendingSuggestions([]);
+        setRunOutSoon([]);
         return;
       }
       setIsLoading(true);
       setError(null);
       try {
-        const [stockData, expiryData] = await Promise.all([
+        const [stockData, expiryData, shopResult, suggResult, predResult] = await Promise.all([
           getInventorySummary(activeHousehold.id, signal),
           getExpirySummary(activeHousehold.id, signal),
+          getShoppingListSummary(activeHousehold.id, signal).catch(() => null),
+          listConsumptionSuggestions(activeHousehold.id, "PENDING", signal).catch(() => []),
+          getConsumptionPredictions(activeHousehold.id, signal).catch(() => null),
         ]);
         setSummary(stockData);
         setExpirySummary(expiryData);
+        setShoppingSummary(shopResult);
+        setPendingSuggestions(suggResult);
+        const soonItems = (predResult?.items ?? []).filter(
+          (item) =>
+            item.estimated_days_remaining !== null &&
+            item.estimated_days_remaining <= 7 &&
+            item.confidence !== "INSUFFICIENT_DATA",
+        );
+        setRunOutSoon(soonItems.slice(0, 4));
       } catch (err) {
         if (signal?.aborted) return;
         setError(getApiErrorMessage(err, "Unable to load dashboard summary."));
@@ -153,6 +190,102 @@ export function DashboardPage() {
                 {summary.out_of_stock_count}
               </p>
               <p className="mt-1 text-xs text-rose-700/70">Empty right now</p>
+            </div>
+          </section>
+
+          {/* Compact Action Center */}
+          <section
+            aria-label="Action center"
+            className="rounded-2xl border border-stone-200/80 bg-white p-5 shadow-sm"
+          >
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h2 className="text-base font-semibold text-stone-900">Action center</h2>
+                <p className="text-xs text-stone-500">
+                  Quick tasks and signals from your pantry, shopping list, and forecasts.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Link
+                  to="/document-scanner"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 text-xs font-semibold text-white transition hover:bg-emerald-800"
+                >
+                  <ScanIcon className="h-3.5 w-3.5" />
+                  Scan receipt
+                </Link>
+                <Link
+                  to="/consumption"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-stone-200 bg-white px-3.5 text-xs font-semibold text-stone-700 transition hover:bg-stone-50"
+                >
+                  <ActivityIcon className="h-3.5 w-3.5" />
+                  Log usage
+                </Link>
+                <Link
+                  to="/prices"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-stone-200 bg-white px-3.5 text-xs font-semibold text-stone-700 transition hover:bg-stone-50"
+                >
+                  <ReceiptIcon className="h-3.5 w-3.5" />
+                  Prices
+                </Link>
+              </div>
+            </div>
+
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <Link
+                to="/consumption?tab=intelligence"
+                className="flex flex-col justify-between rounded-xl border border-stone-200/80 bg-stone-50/70 p-3.5 transition hover:border-emerald-300"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-stone-600">Pending suggestions</span>
+                  <ActivityIcon className="h-4 w-4 text-emerald-700" />
+                </div>
+                <p className="mt-1.5 text-2xl font-bold tabular-nums text-stone-900">
+                  {pendingSuggestions.length}
+                </p>
+                <p className="mt-0.5 text-[11px] text-stone-500">
+                  {pendingSuggestions.length > 0
+                    ? "Ready to confirm or edit"
+                    : "No unconfirmed usage prompts"}
+                </p>
+              </Link>
+
+              <Link
+                to="/consumption?tab=intelligence"
+                className="flex flex-col justify-between rounded-xl border border-stone-200/80 bg-stone-50/70 p-3.5 transition hover:border-amber-300"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-stone-600">Predicted run-out (≤7d)</span>
+                  <InventoryIcon className="h-4 w-4 text-amber-700" />
+                </div>
+                <p className="mt-1.5 text-2xl font-bold tabular-nums text-stone-900">
+                  {runOutSoon.length}
+                </p>
+                <p className="mt-0.5 truncate text-[11px] text-stone-500">
+                  {runOutSoon.length > 0
+                    ? runOutSoon
+                        .map((i) => `${i.item_name} (~${i.estimated_days_remaining}d)`)
+                        .join(", ")
+                    : "No imminent depletion forecasts"}
+                </p>
+              </Link>
+
+              <Link
+                to="/shopping-list"
+                className="flex flex-col justify-between rounded-xl border border-stone-200/80 bg-stone-50/70 p-3.5 transition hover:border-emerald-300"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-stone-600">Pending shopping</span>
+                  <ShoppingCartIcon className="h-4 w-4 text-emerald-700" />
+                </div>
+                <p className="mt-1.5 text-2xl font-bold tabular-nums text-stone-900">
+                  {shoppingSummary?.pending_count ?? 0}
+                </p>
+                <p className="mt-0.5 text-[11px] text-stone-500">
+                  {(shoppingSummary?.purchased_count ?? 0) > 0
+                    ? `${shoppingSummary?.purchased_count} purchased ready to review`
+                    : "Items to pick up"}
+                </p>
+              </Link>
             </div>
           </section>
 

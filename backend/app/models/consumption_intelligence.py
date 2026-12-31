@@ -26,6 +26,7 @@ from app.models.enums import (
     ALLOWED_CATEGORIES,
     ALLOWED_CONSUMPTION_TRENDS,
     ALLOWED_PREDICTION_CONFIDENCES,
+    ALLOWED_REJECT_REASONS,
     ALLOWED_SUGGESTION_STATUSES,
     ALLOWED_UNITS,
     ConsumptionTrend,
@@ -38,6 +39,7 @@ _UNIT_VALUES_SQL = ", ".join(f"'{u}'" for u in ALLOWED_UNITS)
 _CONFIDENCE_VALUES_SQL = ", ".join(f"'{c}'" for c in ALLOWED_PREDICTION_CONFIDENCES)
 _TREND_VALUES_SQL = ", ".join(f"'{t}'" for t in ALLOWED_CONSUMPTION_TRENDS)
 _SUGGESTION_STATUS_SQL = ", ".join(f"'{s}'" for s in ALLOWED_SUGGESTION_STATUSES)
+_REJECT_REASON_SQL = ", ".join(f"'{r}'" for r in ALLOWED_REJECT_REASONS)
 
 
 class ConsumptionPrediction(Base):
@@ -92,6 +94,23 @@ class ConsumptionPrediction(Base):
     prediction_date: Mapped[date] = mapped_column(Date, nullable=False)
     window_days: Mapped[int] = mapped_column(Integer, nullable=False, default=90)
     records_used: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    unique_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    span_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_consumed: Mapped[Decimal | None] = mapped_column(Numeric(12, 3), nullable=True)
+    last_consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    days_since_last_consumption: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    inactive_detected: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    outliers_excluded_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
 
     predicted_daily_quantity: Mapped[Decimal | None] = mapped_column(Numeric(12, 3), nullable=True)
     predicted_weekly_quantity: Mapped[Decimal | None] = mapped_column(Numeric(12, 3), nullable=True)
@@ -144,6 +163,10 @@ class ConsumptionSuggestion(TimestampMixin, Base):
         CheckConstraint(f"unit IN ({_UNIT_VALUES_SQL})", name="valid_unit"),
         CheckConstraint(f"confidence IN ({_CONFIDENCE_VALUES_SQL})", name="valid_confidence"),
         CheckConstraint(f"status IN ({_SUGGESTION_STATUS_SQL})", name="valid_status"),
+        CheckConstraint(
+            f"reject_reason IS NULL OR reject_reason IN ({_REJECT_REASON_SQL})",
+            name="valid_reject_reason",
+        ),
         UniqueConstraint(
             "household_id",
             "inventory_item_id",
@@ -200,4 +223,6 @@ class ConsumptionSuggestion(TimestampMixin, Base):
     )
     confidence: Mapped[str] = mapped_column(String(25), nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False)
+    reject_reason: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    reject_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     responded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

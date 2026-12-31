@@ -6,11 +6,13 @@ import { EmptyState, ErrorBanner, LoadingSpinner } from "../components/EmptyStat
 import {
   EditIcon,
   HouseholdsIcon,
+  InventoryIcon,
   PlusIcon,
   SearchIcon,
   ShoppingCartIcon,
   TrashIcon,
 } from "../components/Icons";
+import { MoveToInventoryModal } from "../components/MoveToInventoryModal";
 import { ShoppingListItemModal } from "../components/ShoppingListItemModal";
 import { useHouseholds } from "../context/HouseholdContext";
 import { useToast } from "../context/ToastContext";
@@ -21,11 +23,13 @@ import {
   deleteShoppingListItem,
   getShoppingListSummary,
   listShoppingList,
+  moveShoppingItemToInventory,
   updateShoppingListItem,
 } from "../services/shoppingListService";
 import { CATEGORIES } from "../types/api";
 import type {
   ItemCategory,
+  MoveToInventoryPayload,
   ShoppingListItem,
   ShoppingListItemPayload,
   ShoppingListResponse,
@@ -59,6 +63,7 @@ export function ShoppingListPage() {
   const [editingItem, setEditingItem] = useState<ShoppingListItem | null>(null);
   const [deletingItem, setDeletingItem] = useState<ShoppingListItem | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [restockingItem, setRestockingItem] = useState<ShoppingListItem | null>(null);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -147,6 +152,17 @@ export function ShoppingListPage() {
     } finally {
       setBusyItemId(null);
     }
+  };
+
+  const handleMoveToInventory = async (payload: MoveToInventoryPayload) => {
+    if (!activeHousehold || !restockingItem) return;
+    const res = await moveShoppingItemToInventory(activeHousehold.id, restockingItem.id, payload);
+    toast.success(
+      res.action === "increase"
+        ? `Restocked ${res.inventory_item.name} to ${formatQuantity(res.inventory_item.quantity)} ${res.inventory_item.unit}.`
+        : `Added ${res.inventory_item.name} (${formatQuantity(res.inventory_item.quantity)} ${res.inventory_item.unit}) to inventory.`,
+    );
+    await loadShoppingList();
   };
 
   const handleDeleteConfirm = async () => {
@@ -242,6 +258,11 @@ export function ShoppingListPage() {
               <span className="inline-flex items-center rounded-full bg-stone-100 px-2 py-0.5 text-[11px] font-medium text-stone-600 ring-1 ring-stone-200/80 ring-inset">
                 {item.category}
               </span>
+              {item.restocked_at && (
+                <span className="inline-flex items-center rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200 ring-inset">
+                  Restocked
+                </span>
+              )}
             </div>
             <p className="mt-1 text-xs font-medium text-stone-600 tabular-nums">
               {formatQuantity(item.quantity)} {item.unit}
@@ -256,6 +277,17 @@ export function ShoppingListPage() {
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          {item.is_purchased && !item.restocked_at && (
+            <button
+              type="button"
+              onClick={() => setRestockingItem(item)}
+              className="mr-1 inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-100"
+            >
+              <InventoryIcon className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Move to Inventory</span>
+              <span className="sm:hidden">Restock</span>
+            </button>
+          )}
           <button
             type="button"
             aria-label={`Edit ${item.name}`}
@@ -535,6 +567,14 @@ export function ShoppingListPage() {
         isBusy={isDeleting}
         onCancel={() => setDeletingItem(null)}
         onConfirm={() => void handleDeleteConfirm()}
+      />
+
+      <MoveToInventoryModal
+        open={Boolean(restockingItem)}
+        householdId={activeHousehold.id}
+        item={restockingItem}
+        onClose={() => setRestockingItem(null)}
+        onSubmit={handleMoveToInventory}
       />
     </div>
   );

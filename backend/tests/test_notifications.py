@@ -225,7 +225,12 @@ def test_notification_summary_filtering_pagination_and_isolation(client: TestCli
     summary = client.get(f"{base1}/summary", headers=h1_headers).json()
     assert summary["total_count"] == 3  # 1 EXPIRY + 1 OUT_OF_STOCK + 1 LOW_STOCK
     assert summary["unread_count"] == 3
-    assert summary["counts_by_type"] == {"EXPIRY": 1, "LOW_STOCK": 1, "OUT_OF_STOCK": 1}
+    assert summary["counts_by_type"] == {
+        "EXPIRY": 1,
+        "LOW_STOCK": 1,
+        "OUT_OF_STOCK": 1,
+        "PREDICTED_DEPLETION": 0,
+    }
 
     # Filter by type and read status + pagination
     expiry_only = client.get(base1, params={"type": "EXPIRY"}, headers=h1_headers).json()

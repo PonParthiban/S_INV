@@ -6,6 +6,9 @@ import type {
   InventoryListResponse,
   InventoryQueryParams,
   InventorySummary,
+  StockAuditPayload,
+  StockAuditRecord,
+  StockAuditResponse,
 } from "../types/api";
 
 export async function listInventory(
@@ -79,10 +82,41 @@ export async function adjustInventoryQuantity(
   householdId: string,
   itemId: string,
   delta: string,
+  recordAsConsumption = false,
+  notes?: string,
 ): Promise<InventoryItem> {
   const { data } = await api.patch<InventoryItem>(
     `/api/v1/households/${householdId}/inventory/${itemId}/quantity`,
-    { delta },
+    {
+      delta,
+      record_as_consumption: recordAsConsumption,
+      notes: notes || undefined,
+    },
+  );
+  return data;
+}
+
+export async function auditInventoryItem(
+  householdId: string,
+  itemId: string,
+  payload: StockAuditPayload,
+): Promise<StockAuditResponse> {
+  const { data } = await api.post<StockAuditResponse>(
+    `/api/v1/households/${householdId}/inventory/${itemId}/audit`,
+    payload,
+  );
+  return data;
+}
+
+export async function listStockAudits(
+  householdId: string,
+  inventoryItemId?: string,
+  signal?: AbortSignal,
+): Promise<StockAuditRecord[]> {
+  const params = inventoryItemId ? { inventory_item_id: inventoryItemId } : {};
+  const { data } = await api.get<StockAuditRecord[]>(
+    `/api/v1/households/${householdId}/inventory/audits`,
+    { params, signal },
   );
   return data;
 }

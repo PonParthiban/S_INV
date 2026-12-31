@@ -37,6 +37,7 @@ class NotificationType(str, Enum):
     EXPIRY = "EXPIRY"
     LOW_STOCK = "LOW_STOCK"
     OUT_OF_STOCK = "OUT_OF_STOCK"
+    PREDICTED_DEPLETION = "PREDICTED_DEPLETION"
 
 
 class DocumentType(str, Enum):
@@ -74,6 +75,30 @@ class SuggestionStatus(str, Enum):
     IGNORED = "IGNORED"
 
 
+class SuggestionRejectReason(str, Enum):
+    TOO_HIGH = "TOO_HIGH"
+    TOO_LOW = "TOO_LOW"
+    NOT_CONSUMED = "NOT_CONSUMED"
+    SPOILED_DISCARDED = "SPOILED_DISCARDED"
+    TRANSFERRED = "TRANSFERRED"
+    OTHER = "OTHER"
+
+
+class StockAuditReason(str, Enum):
+    CONSUMED = "CONSUMED"
+    SPOILED_EXPIRED = "SPOILED_EXPIRED"
+    TRANSFERRED = "TRANSFERRED"
+    MEASUREMENT_CORRECTION = "MEASUREMENT_CORRECTION"
+    UNKNOWN_OTHER = "UNKNOWN_OTHER"
+
+
+class ConsumptionSource(str, Enum):
+    MANUAL = "MANUAL"
+    SUGGESTION = "SUGGESTION"
+    QUICK_ADJUST = "QUICK_ADJUST"
+    STOCK_AUDIT = "STOCK_AUDIT"
+
+
 ALLOWED_ROLES: tuple[str, ...] = tuple(role.value for role in HouseholdRole)
 ALLOWED_INVITATION_STATUSES: tuple[str, ...] = tuple(s.value for s in InvitationStatus)
 ALLOWED_CATEGORIES: tuple[str, ...] = tuple(category.value for category in ItemCategory)
@@ -84,3 +109,6 @@ ALLOWED_PROCESSING_STATUSES: tuple[str, ...] = tuple(s.value for s in DocumentPr
 ALLOWED_PREDICTION_CONFIDENCES: tuple[str, ...] = tuple(c.value for c in PredictionConfidence)
 ALLOWED_CONSUMPTION_TRENDS: tuple[str, ...] = tuple(t.value for t in ConsumptionTrend)
 ALLOWED_SUGGESTION_STATUSES: tuple[str, ...] = tuple(s.value for s in SuggestionStatus)
+ALLOWED_REJECT_REASONS: tuple[str, ...] = tuple(r.value for r in SuggestionRejectReason)
+ALLOWED_AUDIT_REASONS: tuple[str, ...] = tuple(r.value for r in StockAuditReason)
+ALLOWED_CONSUMPTION_SOURCES: tuple[str, ...] = tuple(s.value for s in ConsumptionSource)

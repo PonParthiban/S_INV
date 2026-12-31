@@ -1,5 +1,7 @@
 import { api } from "../lib/api";
 import type {
+  MoveToInventoryPayload,
+  MoveToInventoryResponse,
   ShoppingListItem,
   ShoppingListItemPayload,
   ShoppingListQueryParams,
@@ -66,4 +68,16 @@ export async function updateShoppingListItem(
 
 export async function deleteShoppingListItem(householdId: string, itemId: string): Promise<void> {
   await api.delete(`/api/v1/households/${householdId}/shopping-list/${itemId}`);
+}
+
+export async function moveShoppingItemToInventory(
+  householdId: string,
+  itemId: string,
+  payload: MoveToInventoryPayload,
+): Promise<MoveToInventoryResponse> {
+  const { data } = await api.post<MoveToInventoryResponse>(
+    `/api/v1/households/${householdId}/shopping-list/${itemId}/move-to-inventory`,
+    payload,
+  );
+  return data;
 }

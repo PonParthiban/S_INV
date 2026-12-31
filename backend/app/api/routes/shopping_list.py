@@ -3,17 +3,27 @@ import math
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_household_membership
 from app.db.session import get_db
 from app.models.enums import ItemCategory, ItemUnit
+from app.models.inventory_item import InventoryItem
 from app.models.shopping_list_item import ShoppingListItem
 from app.models.user import User
-from app.schemas.inventory import SortOrder
+from app.schemas.inventory import (
+    SortOrder,
+    compute_expiry_status,
+    compute_stock_status,
+    get_server_today,
+)
+from app.schemas.inventory import InventoryItemResponse
 from app.schemas.shopping_list import (
+    MoveToInventoryAction,
+    MoveToInventoryRequest,
+    MoveToInventoryResponse,
     ShoppingListItemCreateRequest,
     ShoppingListItemResponse,
     ShoppingListItemUpdateRequest,
@@ -49,7 +59,27 @@ def _to_response(item: ShoppingListItem) -> ShoppingListItemResponse:
         unit=ItemUnit(item.unit),
         is_purchased=item.is_purchased,
         purchased_at=item.purchased_at,
+        restocked_at=item.restocked_at,
+        restocked_inventory_item_id=item.restocked_inventory_item_id,
         notes=item.notes,
+        created_at=item.created_at,
+        updated_at=item.updated_at,
+    )
+
+
+def _to_inventory_response(item: InventoryItem) -> InventoryItemResponse:
+    today = get_server_today()
+    return InventoryItemResponse(
+        id=item.id,
+        household_id=item.household_id,
+        name=item.name,
+        category=ItemCategory(item.category),
+        quantity=item.quantity,
+        unit=ItemUnit(item.unit),
+        minimum_stock=item.minimum_stock,
+        stock_status=compute_stock_status(item.quantity, item.minimum_stock),
+        expiry_date=item.expiry_date,
+        expiry_status=compute_expiry_status(item.expiry_date, today),
         created_at=item.created_at,
         updated_at=item.updated_at,
     )
@@ -328,6 +358,145 @@ def update_shopping_list_item(
         raise
     db.refresh(item)
     return _to_response(item)
+
+
+@router.post("/{item_id}/move-to-inventory", response_model=MoveToInventoryResponse)
+def move_shopping_item_to_inventory(
+    household_id: uuid.UUID,
+    item_id: uuid.UUID,
+    payload: MoveToInventoryRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MoveToInventoryResponse:
+    """Atomically move a purchased shopping-list item into pantry inventory once."""
+    require_household_membership(household_id, db, current_user)
+
+    # Atomic conditional claim prevents concurrent double-restocking.
+    now = datetime.now(timezone.utc)
+    claim_stmt = (
+        update(ShoppingListItem)
+        .where(
+            ShoppingListItem.id == item_id,
+            ShoppingListItem.household_id == household_id,
+            ShoppingListItem.is_purchased.is_(True),
+            ShoppingListItem.restocked_at.is_(None),
+        )
+        .values(restocked_at=now, updated_at=now)
+    )
+
+    try:
+        claim_res = db.execute(claim_stmt)
+        if claim_res.rowcount == 0:
+            db.rollback()
+            existing = _get_item_or_404(db, household_id, item_id)
+            if not existing.is_purchased:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Only purchased shopping list items can be moved to inventory.",
+                )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This shopping list item has already been moved to inventory.",
+            )
+
+        shopping_item = db.scalar(
+            select(ShoppingListItem)
+            .where(
+                ShoppingListItem.id == item_id,
+                ShoppingListItem.household_id == household_id,
+            )
+            .with_for_update()
+        )
+        if shopping_item is None:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Shopping list item not found",
+            )
+
+        effective_name = payload.name or shopping_item.name
+        effective_category = (
+            payload.category.value if payload.category is not None else shopping_item.category
+        )
+        effective_qty = (
+            payload.quantity if payload.quantity is not None else shopping_item.quantity
+        )
+        effective_unit = payload.unit.value if payload.unit is not None else shopping_item.unit
+
+        if payload.action == MoveToInventoryAction.INCREASE:
+            if payload.inventory_item_id is None:
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="inventory_item_id is required when action is 'increase'.",
+                )
+            inv_item = db.scalar(
+                select(InventoryItem)
+                .where(
+                    InventoryItem.id == payload.inventory_item_id,
+                    InventoryItem.household_id == household_id,
+                )
+                .with_for_update()
+            )
+            if inv_item is None:
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Target inventory item not found in this household.",
+                )
+            if inv_item.unit != effective_unit:
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Unit mismatch for '{inv_item.name}': inventory uses '{inv_item.unit}' "
+                        f"but restock specifies '{effective_unit}'. Automatic conversion is disabled."
+                    ),
+                )
+            db.execute(
+                update(InventoryItem)
+                .where(
+                    InventoryItem.id == inv_item.id,
+                    InventoryItem.household_id == household_id,
+                )
+                .values(quantity=InventoryItem.quantity + effective_qty, updated_at=func.now())
+            )
+            db.flush()
+            db.refresh(inv_item)
+        else:
+            inv_item = InventoryItem(
+                household_id=household_id,
+                name=effective_name,
+                category=effective_category,
+                quantity=effective_qty,
+                unit=effective_unit,
+                minimum_stock=payload.minimum_stock,
+                expiry_date=payload.expiry_date,
+            )
+            db.add(inv_item)
+            db.flush()
+
+        shopping_item.restocked_inventory_item_id = inv_item.id
+        db.commit()
+    except HTTPException:
+        raise
+    except (IntegrityError, DataError):
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid restock data",
+        )
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+
+    db.refresh(shopping_item)
+    db.refresh(inv_item)
+    return MoveToInventoryResponse(
+        action=payload.action,
+        shopping_item=_to_response(shopping_item),
+        inventory_item=_to_inventory_response(inv_item),
+    )
 
 
 @router.delete("/{item_id}", status_code=status.HTTP_204_NO_CONTENT)

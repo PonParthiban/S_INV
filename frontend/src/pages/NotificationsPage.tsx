@@ -279,6 +279,7 @@ export function NotificationsPage() {
           <option value="EXPIRY">Expiry alerts</option>
           <option value="LOW_STOCK">Low stock</option>
           <option value="OUT_OF_STOCK">Out of stock</option>
+          <option value="PREDICTED_DEPLETION">Predicted run-out</option>
         </select>
 
         <select

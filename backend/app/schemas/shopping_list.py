@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
 import uuid
@@ -6,11 +6,17 @@ import uuid
 from pydantic import BaseModel, Field, field_validator
 
 from app.models.enums import ItemCategory, ItemUnit
+from app.schemas.inventory import InventoryItemResponse
 
 
 class ShoppingListSortBy(str, Enum):
     CREATED_AT = "created_at"
     NAME = "name"
+
+
+class MoveToInventoryAction(str, Enum):
+    INCREASE = "increase"
+    CREATE = "create"
 
 
 def _strip_required(value: object) -> object:
@@ -70,9 +76,42 @@ class ShoppingListItemResponse(BaseModel):
     unit: ItemUnit
     is_purchased: bool
     purchased_at: datetime | None
+    restocked_at: datetime | None = None
+    restocked_inventory_item_id: uuid.UUID | None = None
     notes: str | None
     created_at: datetime
     updated_at: datetime
+
+
+class MoveToInventoryRequest(BaseModel):
+    action: MoveToInventoryAction
+    inventory_item_id: uuid.UUID | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=150)
+    category: ItemCategory | None = None
+    quantity: Decimal | None = Field(
+        default=None,
+        gt=0,
+        max_digits=12,
+        decimal_places=3,
+        allow_inf_nan=False,
+    )
+    unit: ItemUnit | None = None
+    minimum_stock: Decimal = Field(
+        default=Decimal("0"),
+        ge=0,
+        max_digits=12,
+        decimal_places=3,
+        allow_inf_nan=False,
+    )
+    expiry_date: date | None = None
+
+    _strip_name = field_validator("name", mode="before")(_strip_optional)
+
+
+class MoveToInventoryResponse(BaseModel):
+    action: MoveToInventoryAction
+    shopping_item: ShoppingListItemResponse
+    inventory_item: InventoryItemResponse
 
 
 class ShoppingListResponse(BaseModel):

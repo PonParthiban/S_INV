@@ -78,6 +78,20 @@ class ShoppingListItem(TimestampMixin, Base):
         DateTime(timezone=True),
         nullable=True,
     )
+    restocked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    restocked_inventory_item_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey(
+            "inventory_items.id",
+            name="fk_shopping_list_items_restocked_inv_item",
+            ondelete="SET NULL",
+        ),
+        nullable=True,
+        index=True,
+    )
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     household: Mapped["Household"] = relationship(back_populates="shopping_list_items")

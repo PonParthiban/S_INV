@@ -1,37 +1,64 @@
-import { NavLink, Outlet, useNavigate } from "react-router-dom";
+import { useState } from "react";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 
 import { useAuth } from "../context/AuthContext";
 import { useHouseholds } from "../context/HouseholdContext";
 import {
   ActivityIcon,
+  BellIcon,
   ChevronDownIcon,
   DashboardIcon,
   HouseholdsIcon,
   InventoryIcon,
   LogoutIcon,
+  MoreIcon,
   PantryLogoIcon,
+  ReceiptIcon,
   ScanIcon,
   SettingsIcon,
   ShoppingCartIcon,
 } from "./Icons";
 import { NotificationBell } from "./NotificationBell";
 
-const NAV_ITEMS = [
-  { to: "/", label: "Dashboard", mobileLabel: "Home", icon: DashboardIcon, end: true },
-  { to: "/inventory", label: "Inventory", mobileLabel: "Pantry", icon: InventoryIcon, end: false },
-  { to: "/consumption", label: "Consumption", mobileLabel: "Usage", icon: ActivityIcon, end: false },
-  { to: "/shopping-list", label: "Shopping", mobileLabel: "Shop", icon: ShoppingCartIcon, end: false },
-  { to: "/document-scanner", label: "Scanner", mobileLabel: "Scan", icon: ScanIcon, end: false },
-  { to: "/households", label: "Households", mobileLabel: "Homes", icon: HouseholdsIcon, end: false },
-  { to: "/settings", label: "Settings", mobileLabel: "Settings", icon: SettingsIcon, end: false },
+const DESKTOP_NAV_ITEMS = [
+  { to: "/", label: "Dashboard", icon: DashboardIcon, end: true },
+  { to: "/inventory", label: "Inventory", icon: InventoryIcon, end: false },
+  { to: "/consumption", label: "Consumption", icon: ActivityIcon, end: false },
+  { to: "/shopping-list", label: "Shopping", icon: ShoppingCartIcon, end: false },
+  { to: "/document-scanner", label: "Scanner", icon: ScanIcon, end: false },
+  { to: "/prices", label: "Price History", icon: ReceiptIcon, end: false },
+  { to: "/households", label: "Households", icon: HouseholdsIcon, end: false },
+  { to: "/settings", label: "Settings", icon: SettingsIcon, end: false },
+] as const;
+
+const MOBILE_PRIMARY_ITEMS = [
+  { to: "/", mobileLabel: "Home", icon: DashboardIcon, end: true },
+  { to: "/inventory", mobileLabel: "Pantry", icon: InventoryIcon, end: false },
+  { to: "/shopping-list", mobileLabel: "Shop", icon: ShoppingCartIcon, end: false },
+  { to: "/document-scanner", mobileLabel: "Scan", icon: ScanIcon, end: false },
+] as const;
+
+const MOBILE_SECONDARY_ITEMS = [
+  { to: "/consumption", label: "Consumption & Intelligence", icon: ActivityIcon },
+  { to: "/prices", label: "Receipt Price History", icon: ReceiptIcon },
+  { to: "/households", label: "Households & Invitations", icon: HouseholdsIcon },
+  { to: "/notifications", label: "Notifications", icon: BellIcon },
+  { to: "/settings", label: "Settings", icon: SettingsIcon },
 ] as const;
 
 export function AppShell() {
   const { user, logout } = useAuth();
   const { households, activeHousehold, setActiveHouseholdId } = useHouseholds();
   const navigate = useNavigate();
+  const location = useLocation();
+  const [moreOpen, setMoreOpen] = useState(false);
+
+  const isSecondaryActive = MOBILE_SECONDARY_ITEMS.some((item) =>
+    location.pathname.startsWith(item.to),
+  );
 
   const handleLogout = () => {
+    setMoreOpen(false);
     logout();
     navigate("/login", { replace: true });
   };
@@ -80,8 +107,8 @@ export function AppShell() {
           </div>
         </div>
 
-        <nav aria-label="Primary" className="mt-5 flex-1 space-y-1 px-3">
-          {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
+        <nav aria-label="Primary" className="mt-5 flex-1 space-y-1 overflow-y-auto px-3">
+          {DESKTOP_NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
             <NavLink
               key={to}
               to={to}
@@ -162,27 +189,98 @@ export function AppShell() {
           <Outlet />
         </main>
 
-        {/* Mobile Bottom Navigation */}
+        {/* Mobile "More" Menu Sheet */}
+        {moreOpen && (
+          <div
+            className="fixed inset-0 z-30 flex items-end bg-stone-950/40 backdrop-blur-[1px] md:hidden"
+            role="dialog"
+            aria-modal="true"
+            aria-label="More navigation options"
+            onClick={() => setMoreOpen(false)}
+          >
+            <div
+              className="pb-safe w-full rounded-t-2xl border-t border-stone-200 bg-white p-4 shadow-2xl"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <div className="mb-3 flex items-center justify-between px-1">
+                <p className="text-sm font-semibold text-stone-900">More</p>
+                <button
+                  type="button"
+                  onClick={() => setMoreOpen(false)}
+                  aria-label="Close menu"
+                  className="rounded-lg p-1.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700"
+                >
+                  ✕
+                </button>
+              </div>
+              <nav aria-label="Secondary" className="space-y-1">
+                {MOBILE_SECONDARY_ITEMS.map(({ to, label, icon: Icon }) => (
+                  <NavLink
+                    key={to}
+                    to={to}
+                    onClick={() => setMoreOpen(false)}
+                    className={({ isActive }) =>
+                      `flex items-center gap-3 rounded-xl px-3 py-3 text-sm font-medium transition ${
+                        isActive
+                          ? "bg-emerald-50 text-emerald-800"
+                          : "text-stone-700 hover:bg-stone-100"
+                      }`
+                    }
+                  >
+                    <Icon className="h-5 w-5 shrink-0" />
+                    <span>{label}</span>
+                  </NavLink>
+                ))}
+              </nav>
+              <div className="mt-3 border-t border-stone-100 pt-3">
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="flex h-11 w-full items-center justify-center gap-2 rounded-xl border border-stone-200 bg-white text-sm font-medium text-stone-700 hover:bg-stone-50"
+                >
+                  <LogoutIcon className="h-4 w-4" />
+                  <span>Sign out</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Mobile Bottom Navigation (5 fixed non-scrolling items) */}
         <nav
           aria-label="Mobile primary"
           className="pb-safe fixed inset-x-0 bottom-0 z-20 border-t border-stone-200 bg-white/95 backdrop-blur-sm md:hidden"
         >
-          <div className="flex overflow-x-auto">
-            {NAV_ITEMS.map(({ to, mobileLabel, icon: Icon, end }) => (
+          <div className="grid grid-cols-5">
+            {MOBILE_PRIMARY_ITEMS.map(({ to, mobileLabel, icon: Icon, end }) => (
               <NavLink
                 key={to}
                 to={to}
                 end={end}
+                onClick={() => setMoreOpen(false)}
                 className={({ isActive }) =>
-                  `flex min-w-[58px] flex-1 flex-col items-center gap-1 py-2.5 text-[10px] font-medium transition ${
+                  `flex flex-col items-center gap-1 py-2.5 text-[11px] font-medium transition ${
                     isActive ? "text-emerald-700" : "text-stone-500 hover:text-stone-800"
                   }`
                 }
               >
                 <Icon className="h-5 w-5" />
-                <span className="truncate">{mobileLabel}</span>
+                <span>{mobileLabel}</span>
               </NavLink>
             ))}
+            <button
+              type="button"
+              onClick={() => setMoreOpen((prev) => !prev)}
+              aria-expanded={moreOpen}
+              className={`flex flex-col items-center gap-1 py-2.5 text-[11px] font-medium transition ${
+                moreOpen || isSecondaryActive
+                  ? "text-emerald-700"
+                  : "text-stone-500 hover:text-stone-800"
+              }`}
+            >
+              <MoreIcon className="h-5 w-5" />
+              <span>More</span>
+            </button>
           </div>
         </nav>
       </div>

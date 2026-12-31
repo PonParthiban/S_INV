@@ -17,13 +17,19 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
-from app.models.enums import ALLOWED_CATEGORIES, ALLOWED_UNITS
+from app.models.enums import (
+    ALLOWED_CATEGORIES,
+    ALLOWED_CONSUMPTION_SOURCES,
+    ALLOWED_UNITS,
+    ConsumptionSource,
+)
 
 if TYPE_CHECKING:
     from app.models.household import Household
 
 _CATEGORY_VALUES_SQL = ", ".join(f"'{category}'" for category in ALLOWED_CATEGORIES)
 _UNIT_VALUES_SQL = ", ".join(f"'{unit}'" for unit in ALLOWED_UNITS)
+_SOURCE_VALUES_SQL = ", ".join(f"'{source}'" for source in ALLOWED_CONSUMPTION_SOURCES)
 
 
 class ConsumptionRecord(Base):
@@ -33,6 +39,7 @@ class ConsumptionRecord(Base):
         CheckConstraint("quantity_consumed > 0", name="positive_quantity"),
         CheckConstraint(f"category IN ({_CATEGORY_VALUES_SQL})", name="valid_category"),
         CheckConstraint(f"unit IN ({_UNIT_VALUES_SQL})", name="valid_unit"),
+        CheckConstraint(f"source IN ({_SOURCE_VALUES_SQL})", name="valid_source"),
         Index("ix_consumption_records_household_consumed_at", "household_id", "consumed_at"),
         Index("ix_consumption_records_household_category", "household_id", "category"),
     )
@@ -66,6 +73,12 @@ class ConsumptionRecord(Base):
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
+    )
+    source: Mapped[str] = mapped_column(
+        String(25),
+        nullable=False,
+        default=ConsumptionSource.MANUAL.value,
+        server_default=ConsumptionSource.MANUAL.value,
     )
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(

@@ -5,7 +5,7 @@ import uuid
 
 from pydantic import BaseModel, Field, field_validator
 
-from app.models.enums import ItemCategory, ItemUnit
+from app.models.enums import ItemCategory, ItemUnit, StockAuditReason
 
 
 class StockStatus(str, Enum):
@@ -117,6 +117,46 @@ class InventoryItemUpdateRequest(BaseModel):
 
 class QuantityUpdateRequest(BaseModel):
     delta: Decimal = Field(max_digits=12, decimal_places=3, allow_inf_nan=False)
+    record_as_consumption: bool = False
+    notes: str | None = Field(default=None, max_length=500)
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def _clean_notes(cls, value: object) -> object:
+        if isinstance(value, str):
+            trimmed = value.strip()
+            return trimmed if trimmed else None
+        return value
+
+
+class StockAuditRequest(BaseModel):
+    physical_quantity: Decimal = Field(ge=0, max_digits=12, decimal_places=3, allow_inf_nan=False)
+    reason: StockAuditReason
+    notes: str | None = Field(default=None, max_length=500)
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def _clean_notes(cls, value: object) -> object:
+        if isinstance(value, str):
+            trimmed = value.strip()
+            return trimmed if trimmed else None
+        return value
+
+
+class StockAuditRecordResponse(BaseModel):
+    id: uuid.UUID
+    household_id: uuid.UUID
+    inventory_item_id: uuid.UUID | None
+    audited_by: uuid.UUID | None
+    consumption_record_id: uuid.UUID | None
+    item_name: str
+    unit: ItemUnit
+    recorded_quantity: Decimal
+    physical_quantity: Decimal
+    difference: Decimal
+    reason: StockAuditReason
+    notes: str | None
+    audited_at: datetime
 
 
 class InventoryItemResponse(BaseModel):

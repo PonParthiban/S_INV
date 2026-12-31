@@ -6,14 +6,15 @@ scheduled job (cron / Celery Beat / Kubernetes CronJob) iterating over active
 households once per day in production without modifying business logic.
 """
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 import uuid
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models.enums import NotificationType
+from app.models.consumption_intelligence import ConsumptionPrediction
+from app.models.enums import NotificationType, PredictionConfidence
 from app.models.inventory_item import InventoryItem
 from app.models.notification import Notification
 from app.schemas.inventory import (
@@ -118,12 +119,70 @@ def _build_candidates_for_item(item: InventoryItem, today: date) -> list[AlertCa
     return candidates
 
 
+def _build_depletion_candidates(
+    db: Session,
+    household_id: uuid.UUID,
+    items_by_id: dict[uuid.UUID, InventoryItem],
+    today: date,
+) -> list[AlertCandidate]:
+    """Generate predicted run-out alerts from persisted HIGH/MEDIUM forecasts."""
+    rows = db.scalars(
+        select(ConsumptionPrediction)
+        .where(
+            ConsumptionPrediction.household_id == household_id,
+            ConsumptionPrediction.inventory_item_id.is_not(None),
+        )
+        .order_by(
+            ConsumptionPrediction.prediction_date.desc(),
+            ConsumptionPrediction.created_at.desc(),
+        )
+    ).all()
+
+    seen_item_ids: set[uuid.UUID] = set()
+    candidates: list[AlertCandidate] = []
+    for pred in rows:
+        item_id = pred.inventory_item_id
+        if item_id is None or item_id in seen_item_ids:
+            continue
+        seen_item_ids.add(item_id)
+
+        item = items_by_id.get(item_id)
+        if item is None or item.quantity <= 0:
+            continue
+        if pred.inactive_detected:
+            continue
+        if pred.confidence not in (PredictionConfidence.HIGH.value, PredictionConfidence.MEDIUM.value):
+            continue
+        if pred.estimated_days_remaining is None or pred.estimated_days_remaining <= 0:
+            continue
+        if pred.estimated_days_remaining > 7.0:
+            continue
+
+        days_left = max(1, round(pred.estimated_days_remaining))
+        depletion_date = pred.prediction_date + timedelta(days=days_left)
+        bucket = "3d" if pred.estimated_days_remaining <= 3.0 else "7d"
+        day_label = "day" if days_left == 1 else "days"
+        candidates.append(
+            AlertCandidate(
+                type=NotificationType.PREDICTED_DEPLETION,
+                dedup_key=f"depletion:{item.id}:{bucket}:{depletion_date.isoformat()}",
+                title=f"{item.name} may run out in ~{days_left} {day_label}",
+                message=(
+                    f"Based on {pred.confidence.lower()} confidence usage forecasts, "
+                    f"{item.name} is estimated to run out around {depletion_date.isoformat()}."
+                ),
+                inventory_item_id=item.id,
+            )
+        )
+    return candidates
+
+
 def generate_household_notifications(
     db: Session,
     household_id: uuid.UUID,
     today: date | None = None,
 ) -> GenerationResult:
-    """Idempotently sync expiry & stock alerts for a single household.
+    """Idempotently sync expiry, stock, and predicted depletion alerts for a household.
 
     - Inserts new alerts using `dedup_key` with a DB unique constraint and savepoints
       so concurrent calls cannot create duplicate notifications.
@@ -137,8 +196,11 @@ def generate_household_notifications(
     ).all()
 
     candidates: list[AlertCandidate] = []
+    items_by_id: dict[uuid.UUID, InventoryItem] = {}
     for item in items:
+        items_by_id[item.id] = item
         candidates.extend(_build_candidates_for_item(item, current_date))
+    candidates.extend(_build_depletion_candidates(db, household_id, items_by_id, current_date))
 
     active_keys = {candidate.dedup_key for candidate in candidates}
 

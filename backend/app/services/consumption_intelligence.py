@@ -3,9 +3,10 @@
 Design goals:
 - Pure statistical forecasting (zero ML/LLM dependencies).
 - Rolling windows (never reset on calendar month boundaries).
-- Missing days are never treated as zero consumption.
+- Inactivity detection reduces confidence when recent activity is missing.
+- MAD-based outlier resistance prevents single spikes from distorting forecasts
+  without ever modifying or deleting actual consumption records.
 - Predictions and suggestions never auto-deduct stock or create ConsumptionRecord rows.
-- Clean service interfaces so future notifications and AI assistant features can reuse them.
 """
 from collections import defaultdict
 from dataclasses import dataclass
@@ -80,36 +81,91 @@ def _coefficient_of_variation(values: list[float]) -> float:
     return statistics.pstdev(values) / mean
 
 
+def _filter_upper_outliers_mad(
+    active_days: list[date],
+    day_totals: dict[date, Decimal],
+) -> tuple[list[date], list[float], int]:
+    """Identify unusually large upper-tail consumption spikes using MAD.
+
+    Actual ConsumptionRecord rows are NEVER modified or deleted. Returned
+    filtered lists are used strictly for forecasting stability.
+    """
+    raw_vals = [float(day_totals[d]) for d in active_days]
+    if len(raw_vals) < 4:
+        return active_days, raw_vals, 0
+
+    med = statistics.median(raw_vals)
+    abs_devs = [abs(v - med) for v in raw_vals]
+    mad = statistics.median(abs_devs)
+
+    filtered_days: list[date] = []
+    filtered_vals: list[float] = []
+    excluded = 0
+
+    for d, v in zip(active_days, raw_vals):
+        is_spike = False
+        if mad > 0:
+            modified_z = 0.6745 * (v - med) / mad
+            is_spike = modified_z > 3.5
+        elif med > 0:
+            # When all typical days are identical (MAD == 0), treat > 3x median as a spike.
+            is_spike = v > med * 3.0
+
+        if is_spike:
+            excluded += 1
+        else:
+            filtered_days.append(d)
+            filtered_vals.append(v)
+
+    # Safety fallback: never strip so many points that forecasting loses its history,
+    # and treat >25% extreme points as genuine high variability rather than rare outliers.
+    if len(filtered_vals) < 2 or (excluded / len(raw_vals)) > 0.25:
+        return active_days, raw_vals, 0
+    return filtered_days, filtered_vals, excluded
+
+
 def _compute_confidence(
     record_count: int,
     unique_days: int,
     span_days: int,
     variability: float,
-) -> tuple[PredictionConfidence, str]:
+    days_since_last: int = 0,
+    avg_interval_days: float = 1.0,
+) -> tuple[PredictionConfidence, str, bool]:
     if record_count < 3 or unique_days < 2:
         return (
             PredictionConfidence.INSUFFICIENT_DATA,
             f"Only {record_count} record(s) across {unique_days} day(s); at least 3 records on 2+ days are needed.",
+            False,
         )
+
+    inactivity_threshold = max(14.0, avg_interval_days * 3.0)
+    inactive_detected = days_since_last > inactivity_threshold
 
     if unique_days >= 10 and span_days >= 14 and variability <= 0.35:
-        return (
-            PredictionConfidence.HIGH,
-            f"{record_count} records across {span_days} days with very consistent usage (CV {variability:.2f}).",
+        confidence = PredictionConfidence.HIGH
+        reason = f"{record_count} records across {span_days} days with very consistent usage (CV {variability:.2f})."
+    elif unique_days >= 5 and span_days >= 7 and variability <= 0.70:
+        confidence = PredictionConfidence.MEDIUM
+        reason = f"{record_count} records across {span_days} days with moderate consistency (CV {variability:.2f})."
+    else:
+        reasons: list[str] = [f"{record_count} records across {span_days} days"]
+        if unique_days < 5:
+            reasons.append("limited distinct days")
+        if variability > 0.70:
+            reasons.append(f"high usage variability (CV {variability:.2f})")
+        confidence = PredictionConfidence.LOW
+        reason = "; ".join(reasons) + "."
+
+    if inactive_detected:
+        if confidence in (PredictionConfidence.HIGH, PredictionConfidence.MEDIUM):
+            confidence = PredictionConfidence.LOW
+        reason = (
+            f"Inactive: no consumption logged for {days_since_last} days "
+            f"(typical interval {avg_interval_days:.1f} days). Confidence reduced."
         )
 
-    if unique_days >= 5 and span_days >= 7 and variability <= 0.70:
-        return (
-            PredictionConfidence.MEDIUM,
-            f"{record_count} records across {span_days} days with moderate consistency (CV {variability:.2f}).",
-        )
-
-    reasons: list[str] = [f"{record_count} records across {span_days} days"]
-    if unique_days < 5:
-        reasons.append("limited distinct days")
-    if variability > 0.70:
-        reasons.append(f"high usage variability (CV {variability:.2f})")
-    return PredictionConfidence.LOW, "; ".join(reasons) + "."
+    return confidence, reason, inactive_detected
 
 
 @dataclass(frozen=True)
@@ -140,12 +196,23 @@ class ItemForecastResult:
     confidence_reason: str
     current_stock: Decimal | None
     estimated_days_remaining: float | None
+    estimated_depletion_date: date | None
+    days_since_last_consumption: int | None
+    inactive_detected: bool
+    outliers_excluded_count: int
     pattern_label: str
 
 
-def _classify_pattern(avg_interval_days: float | None, variability: float | None, unique_days: int) -> str:
+def _classify_pattern(
+    avg_interval_days: float | None,
+    variability: float | None,
+    unique_days: int,
+    inactive_detected: bool = False,
+) -> str:
     if unique_days < 2 or avg_interval_days is None:
         return "insufficient_history"
+    if inactive_detected:
+        return "inactive"
     cv = variability or 0.0
     if avg_interval_days <= 1.5 and cv <= 0.45:
         return "frequent_daily"
@@ -204,12 +271,15 @@ def compute_item_forecast(
     record_count = len(compatible)
     total_consumed = _q3(sum((qty for _, qty, _ in compatible), Decimal("0")))
     last_consumed_at = compatible[-1][0].consumed_at
+    days_since_last = max(0, (target_date - active_days[-1]).days) if active_days else 0
     span_days = (active_days[-1] - active_days[0]).days + 1 if unique_days >= 1 else 0
 
     current_stock = _q3(inventory_item.quantity) if inventory_item is not None else None
 
     if unique_days < 2:
-        confidence, reason = _compute_confidence(record_count, unique_days, span_days, 0.0)
+        confidence, reason, inactive_detected = _compute_confidence(
+            record_count, unique_days, span_days, 0.0, days_since_last=days_since_last
+        )
         return ItemForecastResult(
             inventory_item_id=inventory_item.id if inventory_item else latest.inventory_item_id,
             item_name=item_name,
@@ -237,39 +307,49 @@ def compute_item_forecast(
             confidence_reason=reason,
             current_stock=current_stock,
             estimated_days_remaining=None,
+            estimated_depletion_date=None,
+            days_since_last_consumption=days_since_last,
+            inactive_detected=inactive_detected,
+            outliers_excluded_count=0,
             pattern_label="insufficient_history",
         )
+
+    # Outlier-resistant daily quantities via MAD (actual records stay untouched).
+    filtered_days, filtered_qtys, outliers_excluded = _filter_upper_outliers_mad(
+        active_days, day_totals
+    )
 
     gaps = [(active_days[i] - active_days[i - 1]).days for i in range(1, unique_days)]
     avg_interval_days = max(1.0, statistics.fmean(gaps))
     frequency_per_week = round(7.0 / avg_interval_days, 2)
 
-    day_qtys = [float(day_totals[d]) for d in active_days]
-    moving_avg_per_event = statistics.fmean(day_qtys)
+    moving_avg_per_event = statistics.fmean(filtered_qtys)
     moving_avg_daily_f = moving_avg_per_event / avg_interval_days
 
     # Exponential recency decay weighted average (adapts half-life to item cadence)
     half_life = min(45.0, max(7.0, avg_interval_days * 3.0))
     weighted_sum = 0.0
     weight_total = 0.0
-    for d in active_days:
+    for d, qty_val in zip(filtered_days, filtered_qtys):
         age_days = max(0, (target_date - d).days)
         weight = math.pow(0.5, age_days / half_life)
-        weighted_sum += float(day_totals[d]) * weight
+        weighted_sum += qty_val * weight
         weight_total += weight
     weighted_avg_per_event = weighted_sum / weight_total if weight_total > 0 else moving_avg_per_event
     weighted_avg_daily_f = weighted_avg_per_event / avg_interval_days
 
-    # Variability measures both quantity consistency and cadence regularity
-    qty_cv = _coefficient_of_variation(day_qtys)
+    # Variability measures both quantity consistency (outlier-dampened) and cadence regularity
+    qty_cv = _coefficient_of_variation(filtered_qtys)
     interval_cv = _coefficient_of_variation([float(g) for g in gaps]) if len(gaps) >= 2 else 0.0
     variability = max(qty_cv, interval_cv * 0.5)
 
     # Day-of-week factor when sufficient repeat observations exist
     weekday_factor: float | None = None
-    if record_count >= 14 and unique_days >= 14:
+    if record_count >= 14 and len(filtered_days) >= 14:
         same_weekday_vals = [
-            float(day_totals[d]) for d in active_days if d.weekday() == target_date.weekday()
+            qty_val
+            for d, qty_val in zip(filtered_days, filtered_qtys)
+            if d.weekday() == target_date.weekday()
         ]
         if len(same_weekday_vals) >= 2 and moving_avg_per_event > 0:
             raw_factor = statistics.fmean(same_weekday_vals) / moving_avg_per_event
@@ -279,21 +359,23 @@ def compute_item_forecast(
     blended_daily_f = 0.35 * moving_avg_daily_f + 0.65 * weighted_avg_daily_f
     predicted_daily_f = blended_daily_f * weekday_factor if weekday_factor is not None else blended_daily_f
 
-    # Trend comparison: recent half vs earlier half of active consumption days
+    # Trend comparison: recent half vs earlier half of filtered consumption days
     trend_direction = ConsumptionTrend.INSUFFICIENT_DATA
     trend_change_pct: float | None = None
     behavior_shift = False
-    if unique_days >= 4:
-        split_idx = unique_days // 2
-        early_days = active_days[:split_idx]
-        recent_days = active_days[split_idx:]
+    if len(filtered_days) >= 4:
+        split_idx = len(filtered_days) // 2
+        early_days = filtered_days[:split_idx]
+        recent_days = filtered_days[split_idx:]
+        early_qtys = filtered_qtys[:split_idx]
+        recent_qtys = filtered_qtys[split_idx:]
         early_gaps = [(early_days[i] - early_days[i - 1]).days for i in range(1, len(early_days))]
         recent_gaps = [(recent_days[i] - recent_days[i - 1]).days for i in range(1, len(recent_days))]
         early_interval = max(1.0, statistics.fmean(early_gaps)) if early_gaps else avg_interval_days
         recent_interval = max(1.0, statistics.fmean(recent_gaps)) if recent_gaps else avg_interval_days
 
-        early_rate = statistics.fmean([float(day_totals[d]) for d in early_days]) / early_interval
-        recent_rate = statistics.fmean([float(day_totals[d]) for d in recent_days]) / recent_interval
+        early_rate = statistics.fmean(early_qtys) / early_interval
+        recent_rate = statistics.fmean(recent_qtys) / recent_interval
 
         if early_rate > 0:
             trend_change_pct = round(((recent_rate - early_rate) / early_rate) * 100.0, 1)
@@ -305,26 +387,38 @@ def compute_item_forecast(
                 trend_direction = ConsumptionTrend.STABLE
             behavior_shift = abs(trend_change_pct) >= 35.0
 
-    confidence, confidence_reason = _compute_confidence(
+    confidence, confidence_reason, inactive_detected = _compute_confidence(
         record_count=record_count,
         unique_days=unique_days,
         span_days=span_days,
         variability=variability,
+        days_since_last=days_since_last,
+        avg_interval_days=avg_interval_days,
     )
+    if outliers_excluded > 0:
+        confidence_reason = (
+            f"{confidence_reason} Excluded {outliers_excluded} abnormal spike(s) from forecast math."
+        )
 
     moving_avg_daily = _q3(moving_avg_daily_f)
     weighted_avg_daily = _q3(weighted_avg_daily_f)
-    predicted_daily = _q3(predicted_daily_f) if confidence != PredictionConfidence.INSUFFICIENT_DATA else None
+    predicted_daily = (
+        _q3(predicted_daily_f) if confidence != PredictionConfidence.INSUFFICIENT_DATA else None
+    )
     predicted_weekly = _q3(predicted_daily_f * 7.0) if predicted_daily is not None else None
 
+    # Do not project run-out dates for inactive items or insufficient history.
     estimated_days_remaining: float | None = None
+    estimated_depletion_date: date | None = None
     if (
         inventory_item is not None
         and confidence != PredictionConfidence.INSUFFICIENT_DATA
+        and not inactive_detected
         and predicted_daily is not None
         and predicted_daily > 0
     ):
         estimated_days_remaining = round(float(inventory_item.quantity) / float(predicted_daily), 1)
+        estimated_depletion_date = target_date + timedelta(days=max(0, round(estimated_days_remaining)))
 
     return ItemForecastResult(
         inventory_item_id=inventory_item.id if inventory_item else latest.inventory_item_id,
@@ -353,7 +447,13 @@ def compute_item_forecast(
         confidence_reason=confidence_reason,
         current_stock=current_stock,
         estimated_days_remaining=estimated_days_remaining,
-        pattern_label=_classify_pattern(avg_interval_days, variability, unique_days),
+        estimated_depletion_date=estimated_depletion_date,
+        days_since_last_consumption=days_since_last,
+        inactive_detected=inactive_detected,
+        outliers_excluded_count=outliers_excluded,
+        pattern_label=_classify_pattern(
+            avg_interval_days, variability, unique_days, inactive_detected=inactive_detected
+        ),
     )
 
 
@@ -415,7 +515,7 @@ def get_household_analytics(
 def get_persisted_household_predictions(
     db: Session,
     household_id: uuid.UUID,
-) -> tuple[date, list[ItemForecastResult]]:
+) -> tuple[date, datetime | None, list[ItemForecastResult]]:
     """Read the latest persisted prediction snapshot per item without writing to the DB."""
     rows = list(
         db.scalars(
@@ -429,7 +529,7 @@ def get_persisted_household_predictions(
         ).all()
     )
     if not rows:
-        return _utc_today(), []
+        return _utc_today(), None, []
 
     latest_by_key: dict[str, ConsumptionPrediction] = {}
     for row in rows:
@@ -455,6 +555,7 @@ def get_persisted_household_predictions(
         items_by_id = {item.id: item for item in items}
 
     as_of_date = max(row.prediction_date for row in latest_by_key.values())
+    generated_at = max(row.created_at for row in latest_by_key.values())
     results: list[ItemForecastResult] = []
     for row in latest_by_key.values():
         inv_item = items_by_id.get(row.inventory_item_id) if row.inventory_item_id is not None else None
@@ -462,10 +563,22 @@ def get_persisted_household_predictions(
         freq_per_week = round(7.0 / row.avg_interval_days, 2) if row.avg_interval_days else None
         avg_weekly = _q3(row.moving_avg_daily * 7) if row.moving_avg_daily is not None else None
         confidence = PredictionConfidence(row.confidence)
+        inactive = bool(row.inactive_detected)
+        est_days = row.estimated_days_remaining
+        depletion_date = (
+            row.prediction_date + timedelta(days=max(0, round(est_days)))
+            if est_days is not None and not inactive and confidence != PredictionConfidence.INSUFFICIENT_DATA
+            else None
+        )
         pattern_label = (
             "insufficient_history"
             if confidence == PredictionConfidence.INSUFFICIENT_DATA
-            else _classify_pattern(row.avg_interval_days, row.coefficient_of_variation, row.records_used)
+            else _classify_pattern(
+                row.avg_interval_days,
+                row.coefficient_of_variation,
+                row.unique_days if row.unique_days is not None else row.records_used,
+                inactive_detected=inactive,
+            )
         )
         results.append(
             ItemForecastResult(
@@ -474,10 +587,10 @@ def get_persisted_household_predictions(
                 category=ItemCategory(inv_item.category if inv_item is not None else row.category),
                 unit=ItemUnit(row.unit),
                 records_used=row.records_used,
-                unique_days=0,
-                span_days=0,
-                total_consumed=Decimal("0"),
-                last_consumed_at=None,
+                unique_days=row.unique_days or 0,
+                span_days=row.span_days or 0,
+                total_consumed=Decimal(str(row.total_consumed)) if row.total_consumed is not None else Decimal("0"),
+                last_consumed_at=row.last_consumed_at,
                 avg_interval_days=row.avg_interval_days,
                 frequency_per_week=freq_per_week,
                 moving_avg_daily=row.moving_avg_daily,
@@ -494,7 +607,11 @@ def get_persisted_household_predictions(
                 confidence=confidence,
                 confidence_reason=row.confidence_reason,
                 current_stock=current_stock,
-                estimated_days_remaining=row.estimated_days_remaining,
+                estimated_days_remaining=est_days,
+                estimated_depletion_date=depletion_date,
+                days_since_last_consumption=row.days_since_last_consumption,
+                inactive_detected=inactive,
+                outliers_excluded_count=row.outliers_excluded_count or 0,
                 pattern_label=pattern_label,
             )
         )
@@ -506,7 +623,7 @@ def get_persisted_household_predictions(
             -r.records_used,
         )
     )
-    return as_of_date, results
+    return as_of_date, generated_at, results
 
 
 def generate_household_predictions(
@@ -516,7 +633,7 @@ def generate_household_predictions(
     persist: bool = True,
     as_of_date: date | None = None,
 ) -> list[ItemForecastResult]:
-    """Generate per-item consumption forecasts and optionally store snapshots separately."""
+    """Generate per-item consumption forecasts and optionally store complete snapshots."""
     target_date = as_of_date or _utc_today()
     records, items_by_id = _load_window_records_and_items(db, household_id, window_days, target_date)
     grouped = _group_records_by_item(records)
@@ -549,6 +666,13 @@ def generate_household_predictions(
                                 prediction_date=target_date,
                                 window_days=window_days,
                                 records_used=forecast.records_used,
+                                unique_days=forecast.unique_days,
+                                span_days=forecast.span_days,
+                                total_consumed=forecast.total_consumed,
+                                last_consumed_at=forecast.last_consumed_at,
+                                days_since_last_consumption=forecast.days_since_last_consumption,
+                                inactive_detected=forecast.inactive_detected,
+                                outliers_excluded_count=forecast.outliers_excluded_count,
                                 predicted_daily_quantity=forecast.predicted_daily_quantity,
                                 predicted_weekly_quantity=forecast.predicted_weekly_quantity,
                                 moving_avg_daily=forecast.moving_avg_daily,
@@ -566,7 +690,6 @@ def generate_household_predictions(
                         )
                         db.flush()
                 except IntegrityError:
-                    # Concurrent refresh inserted the snapshot for this household/item/date.
                     continue
             elif existing.evaluated_at is None:
                 existing.item_name = forecast.item_name
@@ -574,6 +697,13 @@ def generate_household_predictions(
                 existing.unit = forecast.unit.value
                 existing.window_days = window_days
                 existing.records_used = forecast.records_used
+                existing.unique_days = forecast.unique_days
+                existing.span_days = forecast.span_days
+                existing.total_consumed = forecast.total_consumed
+                existing.last_consumed_at = forecast.last_consumed_at
+                existing.days_since_last_consumption = forecast.days_since_last_consumption
+                existing.inactive_detected = forecast.inactive_detected
+                existing.outliers_excluded_count = forecast.outliers_excluded_count
                 existing.predicted_daily_quantity = forecast.predicted_daily_quantity
                 existing.predicted_weekly_quantity = forecast.predicted_weekly_quantity
                 existing.moving_avg_daily = forecast.moving_avg_daily
@@ -587,7 +717,6 @@ def generate_household_predictions(
                 existing.confidence = forecast.confidence.value
                 existing.confidence_reason = forecast.confidence_reason
                 existing.estimated_days_remaining = forecast.estimated_days_remaining
-            # Already-evaluated snapshots stay immutable and never get duplicated.
 
     if persist:
         db.commit()
@@ -600,6 +729,112 @@ def generate_household_predictions(
         )
     )
     return forecasts
+
+
+def _build_trend_buckets(period: str, as_of_date: date) -> list[tuple[str, date, date]]:
+    buckets: list[tuple[str, date, date]] = []
+    if period == "daily":
+        for days_ago in range(13, -1, -1):
+            d = as_of_date - timedelta(days=days_ago)
+            buckets.append((d.strftime("%b %d"), d, d))
+    elif period == "monthly":
+        year = as_of_date.year
+        month = as_of_date.month
+        raw: list[tuple[str, date, date]] = []
+        for _ in range(6):
+            start = date(year, month, 1)
+            if month == 12:
+                next_start = date(year + 1, 1, 1)
+            else:
+                next_start = date(year, month + 1, 1)
+            end = min(as_of_date, next_start - timedelta(days=1))
+            raw.append((start.strftime("%b"), start, end))
+            month -= 1
+            if month == 0:
+                month = 12
+                year -= 1
+        buckets = list(reversed(raw))
+    else:
+        for w in range(7, -1, -1):
+            end = as_of_date - timedelta(days=w * 7)
+            start = end - timedelta(days=6)
+            buckets.append((start.strftime("%b %d"), start, end))
+    return buckets
+
+
+def get_consumption_trends(
+    db: Session,
+    household_id: uuid.UUID,
+    period: str = "weekly",
+    as_of_date: date | None = None,
+) -> dict:
+    """Build bucketed actual-vs-predicted consumption series for frontend charts."""
+    target_date = as_of_date or _utc_today()
+    bucket_defs = _build_trend_buckets(period, target_date)
+    earliest = bucket_defs[0][1]
+    window_days = max(1, (target_date - earliest).days + 1)
+
+    records, items_by_id = _load_window_records_and_items(db, household_id, window_days, target_date)
+    grouped = _group_records_by_item(records)
+
+    series: list[dict] = []
+    # Top 6 most-active tracked items keep charts readable.
+    sorted_groups = sorted(grouped.values(), key=lambda recs: len(recs), reverse=True)[:6]
+    for group_records in sorted_groups:
+        inv_id = group_records[0].inventory_item_id
+        inv_item = items_by_id.get(inv_id) if inv_id is not None else None
+        forecast = compute_item_forecast(group_records, inv_item, as_of_date=target_date)
+        target_unit = forecast.unit.value
+
+        by_date: dict[date, Decimal] = defaultdict(Decimal)
+        for rec in group_records:
+            converted = _convert_quantity(rec.quantity_consumed, rec.unit, target_unit)
+            if converted is not None:
+                by_date[_record_date(rec)] += converted
+
+        bucket_items = []
+        for label, start, end in bucket_defs:
+            actual = Decimal("0")
+            cursor = start
+            while cursor <= end:
+                actual += by_date.get(cursor, Decimal("0"))
+                cursor += timedelta(days=1)
+            days_in_bucket = max(1, (end - start).days + 1)
+            predicted = (
+                _q3(forecast.predicted_daily_quantity * days_in_bucket)
+                if (
+                    forecast.predicted_daily_quantity is not None
+                    and forecast.confidence != PredictionConfidence.INSUFFICIENT_DATA
+                    and not forecast.inactive_detected
+                )
+                else None
+            )
+            bucket_items.append(
+                {
+                    "label": label,
+                    "start_date": start,
+                    "end_date": end,
+                    "actual_quantity": _q3(actual),
+                    "predicted_quantity": predicted,
+                }
+            )
+
+        series.append(
+            {
+                "inventory_item_id": forecast.inventory_item_id,
+                "item_name": forecast.item_name,
+                "unit": forecast.unit,
+                "confidence": forecast.confidence,
+                "inactive_detected": forecast.inactive_detected,
+                "buckets": bucket_items,
+            }
+        )
+
+    return {
+        "period": period,
+        "as_of_date": target_date,
+        "series": series,
+    }
 
 
 def evaluate_predictions_for_consumption(
@@ -694,6 +929,8 @@ def generate_suggestions_for_household(
             continue
         if forecast.confidence not in (PredictionConfidence.HIGH, PredictionConfidence.MEDIUM):
             continue
+        if forecast.inactive_detected:
+            continue
         if forecast.predicted_daily_quantity is None or forecast.predicted_daily_quantity <= 0:
             continue
         if forecast.current_stock is None or forecast.current_stock <= 0:
@@ -740,7 +977,6 @@ def generate_suggestions_for_household(
                 db.flush()
             created.append(suggestion)
         except IntegrityError:
-            # Concurrent generator inserted the same (household_id, inventory_item_id, suggestion_date).
             continue
 
     if created:

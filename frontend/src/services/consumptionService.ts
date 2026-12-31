@@ -9,6 +9,7 @@ import type {
   ConsumptionRecord,
   ConsumptionSuggestion,
   ConsumptionSummary,
+  ConsumptionTrendsResponse,
   PredictionHistoryResponse,
   SuggestionRespondPayload,
   SuggestionRespondResponse,
@@ -79,6 +80,18 @@ export async function getConsumptionAnalytics(
 ): Promise<ConsumptionAnalyticsResponse> {
   const { data } = await api.get<ConsumptionAnalyticsResponse>(
     `/api/v1/households/${householdId}/consumption/analytics`,
+    { params: { period }, signal },
+  );
+  return data;
+}
+
+export async function getConsumptionTrends(
+  householdId: string,
+  period: AnalyticsPeriod = "weekly",
+  signal?: AbortSignal,
+): Promise<ConsumptionTrendsResponse> {
+  const { data } = await api.get<ConsumptionTrendsResponse>(
+    `/api/v1/households/${householdId}/consumption/trends`,
     { params: { period }, signal },
   );
   return data;

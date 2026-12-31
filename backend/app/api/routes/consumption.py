@@ -13,10 +13,12 @@ from app.db.session import get_db
 from app.models.consumption_intelligence import ConsumptionPrediction, ConsumptionSuggestion
 from app.models.consumption_record import ConsumptionRecord
 from app.models.enums import (
+    ConsumptionSource,
     ConsumptionTrend,
     ItemCategory,
     ItemUnit,
     PredictionConfidence,
+    SuggestionRejectReason,
     SuggestionStatus,
 )
 from app.models.inventory_item import InventoryItem
@@ -31,6 +33,7 @@ from app.schemas.consumption import (
     ConsumptionSortBy,
     ConsumptionSuggestionResponse,
     ConsumptionSummaryResponse,
+    ConsumptionTrendsResponse,
     ItemIntelligenceResponse,
     PredictionAccuracySummary,
     PredictionHistoryRecordResponse,
@@ -47,6 +50,7 @@ from app.services.consumption_intelligence import (
     evaluate_predictions_for_consumption,
     generate_household_predictions,
     generate_suggestions_for_household,
+    get_consumption_trends,
     get_household_analytics,
     get_persisted_household_predictions,
 )
@@ -79,6 +83,7 @@ def _to_response(record: ConsumptionRecord) -> ConsumptionRecordResponse:
         quantity_consumed=record.quantity_consumed,
         unit=ItemUnit(record.unit),
         consumed_at=record.consumed_at,
+        source=ConsumptionSource(record.source),
         notes=record.notes,
         created_at=record.created_at,
     )
@@ -112,6 +117,10 @@ def _to_intelligence_response(result: ItemForecastResult) -> ItemIntelligenceRes
         confidence_reason=result.confidence_reason,
         current_stock=result.current_stock,
         estimated_days_remaining=result.estimated_days_remaining,
+        estimated_depletion_date=result.estimated_depletion_date,
+        days_since_last_consumption=result.days_since_last_consumption,
+        inactive_detected=result.inactive_detected,
+        outliers_excluded_count=result.outliers_excluded_count,
         pattern_label=result.pattern_label,
     )
 
@@ -133,6 +142,12 @@ def _to_suggestion_response(suggestion: ConsumptionSuggestion) -> ConsumptionSug
         status=SuggestionStatus(suggestion.status),
         confidence=PredictionConfidence(suggestion.confidence),
         message=suggestion.message,
+        reject_reason=(
+            SuggestionRejectReason(suggestion.reject_reason)
+            if suggestion.reject_reason is not None
+            else None
+        ),
+        reject_note=suggestion.reject_note,
         responded_at=suggestion.responded_at,
         created_at=suggestion.created_at,
         updated_at=suggestion.updated_at,
@@ -246,6 +261,7 @@ def record_consumption(
             quantity_consumed=payload.quantity_consumed,
             unit=item.unit,
             consumed_at=consumed_at,
+            source=ConsumptionSource.SUGGESTION.value,
             notes=payload.notes,
         )
         db.add(record)
@@ -417,6 +433,18 @@ def get_consumption_analytics_endpoint(
     )
 
 
+@router.get("/trends", response_model=ConsumptionTrendsResponse)
+def get_consumption_trends_endpoint(
+    household_id: uuid.UUID,
+    period: AnalyticsPeriod = Query(default=AnalyticsPeriod.WEEKLY),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ConsumptionTrendsResponse:
+    require_household_membership(household_id, db, current_user)
+    trends = get_consumption_trends(db, household_id=household_id, period=period.value)
+    return ConsumptionTrendsResponse(**trends)
+
+
 @router.get("/predictions", response_model=ConsumptionPredictionsResponse)
 def get_consumption_predictions_endpoint(
     household_id: uuid.UUID,
@@ -424,9 +452,12 @@ def get_consumption_predictions_endpoint(
     db: Session = Depends(get_db),
 ) -> ConsumptionPredictionsResponse:
     require_household_membership(household_id, db, current_user)
-    as_of_date, forecasts = get_persisted_household_predictions(db, household_id=household_id)
+    as_of_date, generated_at, forecasts = get_persisted_household_predictions(
+        db, household_id=household_id
+    )
     return ConsumptionPredictionsResponse(
         as_of_date=as_of_date,
+        generated_at=generated_at,
         items=[_to_intelligence_response(item) for item in forecasts],
     )
 
@@ -438,7 +469,8 @@ def refresh_consumption_predictions_endpoint(
     db: Session = Depends(get_db),
 ) -> ConsumptionPredictionsResponse:
     require_household_membership(household_id, db, current_user)
-    today = datetime.now(timezone.utc).date()
+    now = datetime.now(timezone.utc)
+    today = now.date()
     forecasts = generate_household_predictions(
         db,
         household_id=household_id,
@@ -447,6 +479,7 @@ def refresh_consumption_predictions_endpoint(
     )
     return ConsumptionPredictionsResponse(
         as_of_date=today,
+        generated_at=now,
         items=[_to_intelligence_response(item) for item in forecasts],
     )
 
@@ -569,11 +602,24 @@ def respond_to_suggestion_endpoint(
 
     now = datetime.now(timezone.utc)
     if payload.action in (SuggestionAction.REJECT, SuggestionAction.IGNORE):
-        suggestion.status = (
-            SuggestionStatus.REJECTED.value
-            if payload.action == SuggestionAction.REJECT
-            else SuggestionStatus.IGNORED.value
-        )
+        if payload.action == SuggestionAction.REJECT:
+            suggestion.status = SuggestionStatus.REJECTED.value
+            if payload.reject_reason is not None:
+                suggestion.reject_reason = payload.reject_reason.value
+            if payload.reject_note is not None:
+                if payload.reject_reason != SuggestionRejectReason.OTHER:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail="reject_note is only allowed when reject_reason is OTHER.",
+                    )
+                suggestion.reject_note = payload.reject_note
+        else:
+            if payload.reject_reason is not None or payload.reject_note is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="reject_reason and reject_note are only allowed when rejecting a suggestion.",
+                )
+            suggestion.status = SuggestionStatus.IGNORED.value
         suggestion.responded_by = current_user.id
         suggestion.responded_at = now
         try:
@@ -585,6 +631,12 @@ def respond_to_suggestion_endpoint(
         return SuggestionRespondResponse(
             suggestion=_to_suggestion_response(suggestion),
             consumption_record=None,
+        )
+
+    if payload.reject_reason is not None or payload.reject_note is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="reject_reason and reject_note are only allowed when rejecting a suggestion.",
         )
 
     # CONFIRM or EDIT: atomically deduct stock and create a ConsumptionRecord.
@@ -678,6 +730,7 @@ def respond_to_suggestion_endpoint(
             quantity_consumed=final_qty,
             unit=item.unit,
             consumed_at=consumed_at,
+            source=ConsumptionSource.SUGGESTION.value,
             notes=payload.notes,
         )
         db.add(record)

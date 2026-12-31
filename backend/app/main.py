@@ -12,6 +12,7 @@ from app.api.routes import (
     households,
     inventory,
     notifications,
+    prices,
     shopping_list,
     users,
 )
@@ -130,6 +131,7 @@ def create_app() -> FastAPI:
     app.include_router(households.router, prefix="/api/v1/households")
     app.include_router(inventory.router)
     app.include_router(shopping_list.router)
+    app.include_router(prices.router)
     app.include_router(consumption.router)
     app.include_router(notifications.router)
     app.include_router(document_imports.router)

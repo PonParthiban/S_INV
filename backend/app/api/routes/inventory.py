@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import math
 import uuid
@@ -10,9 +10,12 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_household_membership
 from app.db.session import get_db
-from app.models.enums import ItemCategory, ItemUnit
+from app.models.consumption_record import ConsumptionRecord
+from app.models.enums import ConsumptionSource, ItemCategory, ItemUnit, StockAuditReason
 from app.models.inventory_item import InventoryItem
+from app.models.stock_audit import StockAudit
 from app.models.user import User
+from app.schemas.consumption import ConsumptionRecordResponse
 from app.schemas.inventory import (
     ExpiryStatus,
     ExpirySummaryResponse,
@@ -24,10 +27,13 @@ from app.schemas.inventory import (
     InventorySummaryResponse,
     QuantityUpdateRequest,
     SortOrder,
+    StockAuditRecordResponse,
+    StockAuditRequest,
     compute_expiry_status,
     compute_stock_status,
     get_server_today,
 )
+from app.services.consumption_intelligence import evaluate_predictions_for_consumption
 
 router = APIRouter(
     prefix="/api/v1/households/{household_id}/inventory",
@@ -378,6 +384,63 @@ def get_expiry_summary(
     )
 
 
+def _to_audit_response(audit: StockAudit) -> StockAuditRecordResponse:
+    return StockAuditRecordResponse(
+        id=audit.id,
+        household_id=audit.household_id,
+        inventory_item_id=audit.inventory_item_id,
+        audited_by=audit.audited_by,
+        consumption_record_id=audit.consumption_record_id,
+        item_name=audit.item_name,
+        unit=ItemUnit(audit.unit),
+        recorded_quantity=audit.recorded_quantity,
+        physical_quantity=audit.physical_quantity,
+        difference=audit.difference,
+        reason=StockAuditReason(audit.reason),
+        notes=audit.notes,
+        audited_at=audit.audited_at,
+    )
+
+
+def _to_consumption_response(record: ConsumptionRecord) -> ConsumptionRecordResponse:
+    return ConsumptionRecordResponse(
+        id=record.id,
+        household_id=record.household_id,
+        inventory_item_id=record.inventory_item_id,
+        recorded_by=record.recorded_by,
+        item_name=record.item_name,
+        category=ItemCategory(record.category),
+        quantity_consumed=record.quantity_consumed,
+        unit=ItemUnit(record.unit),
+        consumed_at=record.consumed_at,
+        source=ConsumptionSource(record.source),
+        notes=record.notes,
+        created_at=record.created_at,
+    )
+
+
+# Registered before /{item_id} so "audits" is never matched as a UUID path param.
+@router.get("/audits", response_model=list[StockAuditRecordResponse])
+def list_stock_audits(
+    household_id: uuid.UUID,
+    inventory_item_id: uuid.UUID | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[StockAuditRecordResponse]:
+    require_household_membership(household_id, db, current_user)
+    filters = [StockAudit.household_id == household_id]
+    if inventory_item_id is not None:
+        filters.append(StockAudit.inventory_item_id == inventory_item_id)
+    rows = db.scalars(
+        select(StockAudit)
+        .where(*filters)
+        .order_by(StockAudit.audited_at.desc(), StockAudit.id.asc())
+        .limit(limit)
+    ).all()
+    return [_to_audit_response(row) for row in rows]
+
+
 @router.get("/{item_id}", response_model=InventoryItemResponse)
 def get_inventory_item(
     household_id: uuid.UUID,
@@ -439,6 +502,12 @@ def adjust_inventory_quantity(
 ) -> InventoryItemResponse:
     require_household_membership(household_id, db, current_user)
 
+    if payload.record_as_consumption and payload.delta >= 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Only stock decreases (negative delta) can be recorded as consumption.",
+        )
+
     # Single conditional SQL UPDATE prevents lost updates under concurrent writes
     # and guarantees quantity never drops below 0.
     stmt = (
@@ -463,7 +532,38 @@ def adjust_inventory_quantity(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Quantity cannot go below 0",
             )
+
+        if payload.record_as_consumption:
+            item = _get_household_item_or_404(db, household_id, item_id)
+            consumed_qty = -payload.delta
+            now = datetime.now(timezone.utc)
+            db.add(
+                ConsumptionRecord(
+                    household_id=household_id,
+                    inventory_item_id=item.id,
+                    recorded_by=current_user.id,
+                    item_name=item.name,
+                    category=item.category,
+                    quantity_consumed=consumed_qty,
+                    unit=item.unit,
+                    consumed_at=now,
+                    source=ConsumptionSource.QUICK_ADJUST.value,
+                    notes=payload.notes,
+                )
+            )
+            evaluate_predictions_for_consumption(
+                db,
+                household_id=household_id,
+                inventory_item_id=item.id,
+                actual_quantity=consumed_qty,
+                actual_unit=item.unit,
+                consumed_at=now,
+                user_corrected=False,
+            )
+
         db.commit()
+    except HTTPException:
+        raise
     except (IntegrityError, DataError):
         db.rollback()
         raise HTTPException(
@@ -476,6 +576,118 @@ def adjust_inventory_quantity(
 
     item = _get_household_item_or_404(db, household_id, item_id)
     return _to_item_response(item)
+
+
+@router.post("/{item_id}/audit")
+def audit_inventory_item(
+    household_id: uuid.UUID,
+    item_id: uuid.UUID,
+    payload: StockAuditRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Reconcile recorded stock against a physical count with an explicit reason."""
+    require_household_membership(household_id, db, current_user)
+
+    item = db.scalar(
+        select(InventoryItem)
+        .where(
+            InventoryItem.id == item_id,
+            InventoryItem.household_id == household_id,
+        )
+        .with_for_update()
+    )
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Inventory item not found",
+        )
+
+    recorded_qty = Decimal(str(item.quantity))
+    physical_qty = payload.physical_quantity
+    difference = physical_qty - recorded_qty
+
+    if payload.reason == StockAuditReason.CONSUMED and difference >= 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Reason 'CONSUMED' requires the physically counted quantity to be less than recorded stock.",
+        )
+
+    now = datetime.now(timezone.utc)
+    consumption_record: ConsumptionRecord | None = None
+
+    try:
+        # Critical rule: stock differences ONLY create consumption when user explicitly selects CONSUMED.
+        if payload.reason == StockAuditReason.CONSUMED and difference < 0:
+            consumed_qty = -difference
+            consumption_record = ConsumptionRecord(
+                household_id=household_id,
+                inventory_item_id=item.id,
+                recorded_by=current_user.id,
+                item_name=item.name,
+                category=item.category,
+                quantity_consumed=consumed_qty,
+                unit=item.unit,
+                consumed_at=now,
+                source=ConsumptionSource.STOCK_AUDIT.value,
+                notes=payload.notes or "Recorded via physical stock audit",
+            )
+            db.add(consumption_record)
+            db.flush()
+            evaluate_predictions_for_consumption(
+                db,
+                household_id=household_id,
+                inventory_item_id=item.id,
+                actual_quantity=consumed_qty,
+                actual_unit=item.unit,
+                consumed_at=now,
+                user_corrected=False,
+            )
+
+        item.quantity = physical_qty
+        audit = StockAudit(
+            household_id=household_id,
+            inventory_item_id=item.id,
+            audited_by=current_user.id,
+            consumption_record_id=consumption_record.id if consumption_record is not None else None,
+            item_name=item.name,
+            unit=item.unit,
+            recorded_quantity=recorded_qty,
+            physical_quantity=physical_qty,
+            difference=difference,
+            reason=payload.reason.value,
+            notes=payload.notes,
+            audited_at=now,
+        )
+        db.add(audit)
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except (IntegrityError, DataError):
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid stock audit data",
+        )
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+
+    db.refresh(item)
+    db.refresh(audit)
+    if consumption_record is not None:
+        db.refresh(consumption_record)
+
+    return {
+        "audit": _to_audit_response(audit).model_dump(mode="json"),
+        "inventory_item": _to_item_response(item).model_dump(mode="json"),
+        "consumption_record": (
+            _to_consumption_response(consumption_record).model_dump(mode="json")
+            if consumption_record is not None
+            else None
+        ),
+    }
 
 
 @router.delete("/{item_id}", status_code=status.HTTP_204_NO_CONTENT)

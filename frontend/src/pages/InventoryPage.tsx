@@ -16,6 +16,7 @@ import {
 } from "../components/Icons";
 import { InventoryItemModal } from "../components/InventoryItemModal";
 import { ShoppingListItemModal } from "../components/ShoppingListItemModal";
+import { StockAuditModal } from "../components/StockAuditModal";
 import { StockBadge } from "../components/StockBadge";
 import { useHouseholds } from "../context/HouseholdContext";
 import { useToast } from "../context/ToastContext";
@@ -23,6 +24,7 @@ import { getApiErrorMessage } from "../lib/api";
 import { formatExpiryDate, formatQuantity, formatRelativeTime } from "../lib/format";
 import {
   adjustInventoryQuantity,
+  auditInventoryItem,
   createInventoryItem,
   deleteInventoryItem,
   listInventory,
@@ -39,6 +41,7 @@ import type {
   ItemCategory,
   ShoppingListItemPayload,
   SortOrder,
+  StockAuditPayload,
 } from "../types/api";
 
 type StockFilter = "all" | "low" | "in_stock";
@@ -107,8 +110,10 @@ export function InventoryPage() {
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<InventoryItem | null>(null);
+  const [auditingItem, setAuditingItem] = useState<InventoryItem | null>(null);
   const [deletingItem, setDeletingItem] = useState<InventoryItem | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [recordAsConsumption, setRecordAsConsumption] = useState(false);
   const [shoppingDraft, setShoppingDraft] = useState<Partial<ShoppingListItemPayload> | null>(null);
 
   // Debounce search input to avoid unnecessary API calls while typing.
@@ -180,20 +185,51 @@ export function InventoryPage() {
 
   const handleAdjustQuantity = async (item: InventoryItem, delta: string) => {
     if (!activeHousehold) return;
+    const isDecrease = Number(delta) < 0;
+    const logAsConsumption = isDecrease && recordAsConsumption;
     setBusyItemId(item.id);
     try {
-      const updated = await adjustInventoryQuantity(activeHousehold.id, item.id, delta);
+      const updated = await adjustInventoryQuantity(
+        activeHousehold.id,
+        item.id,
+        delta,
+        logAsConsumption,
+      );
       setData((prev) =>
         prev
           ? { ...prev, items: prev.items.map((entry) => (entry.id === updated.id ? updated : entry)) }
           : prev,
       );
-      toast.success(`${updated.name}: ${formatQuantity(updated.quantity)} ${updated.unit}`);
+      toast.success(
+        logAsConsumption
+          ? `${updated.name}: ${formatQuantity(updated.quantity)} ${updated.unit} (logged as consumption)`
+          : `${updated.name}: ${formatQuantity(updated.quantity)} ${updated.unit}`,
+      );
     } catch (err) {
       toast.error(getApiErrorMessage(err, "Could not update quantity."));
     } finally {
       setBusyItemId(null);
     }
+  };
+
+  const handleAuditSubmit = async (payload: StockAuditPayload) => {
+    if (!activeHousehold || !auditingItem) return;
+    const result = await auditInventoryItem(activeHousehold.id, auditingItem.id, payload);
+    setData((prev) =>
+      prev
+        ? {
+            ...prev,
+            items: prev.items.map((entry) =>
+              entry.id === result.inventory_item.id ? result.inventory_item : entry,
+            ),
+          }
+        : prev,
+    );
+    toast.success(
+      result.consumption_record
+        ? `Audit saved for ${result.inventory_item.name} and logged as consumption.`
+        : `Audit saved for ${result.inventory_item.name}. Stock updated only.`,
+    );
   };
 
   const handleDeleteConfirm = async () => {
@@ -395,18 +431,32 @@ export function InventoryPage() {
           </select>
         </div>
 
-        {hasFilters && (
-          <div className="flex items-center justify-between pt-1 text-xs text-stone-500">
-            <span>{data?.total ?? 0} matching items</span>
-            <button
-              type="button"
-              onClick={clearFilters}
-              className="font-semibold text-emerald-700 hover:text-emerald-800"
-            >
-              Clear filters
-            </button>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-stone-100 pt-2.5">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-stone-700 select-none">
+            <input
+              type="checkbox"
+              checked={recordAsConsumption}
+              onChange={(event) => setRecordAsConsumption(event.target.checked)}
+              className="h-4 w-4 rounded border-stone-300 text-emerald-700 focus:ring-emerald-600"
+            />
+            <span className="font-medium">Record this decrease as consumption</span>
+            <span className="hidden text-[11px] text-stone-400 sm:inline">
+              (applies to − stepper clicks; defaults off)
+            </span>
+          </label>
+          {hasFilters && (
+            <div className="flex items-center gap-3 text-xs text-stone-500">
+              <span>{data?.total ?? 0} matching items</span>
+              <button
+                type="button"
+                onClick={clearFilters}
+                className="font-semibold text-emerald-700 hover:text-emerald-800"
+              >
+                Clear filters
+              </button>
+            </div>
+          )}
+        </div>
       </section>
 
       {error && <ErrorBanner message={error} onRetry={() => void loadItems()} />}
@@ -520,6 +570,15 @@ export function InventoryPage() {
                       )}
                       <button
                         type="button"
+                        aria-label={`Audit ${item.name}`}
+                        title="Physical stock audit"
+                        onClick={() => setAuditingItem(item)}
+                        className="inline-flex h-8 items-center justify-center rounded-lg border border-stone-200 bg-stone-50 px-2 text-[11px] font-semibold text-stone-700 transition hover:bg-stone-100"
+                      >
+                        Audit
+                      </button>
+                      <button
+                        type="button"
                         aria-label={`Edit ${item.name}`}
                         onClick={() => {
                           setEditingItem(item);
@@ -608,6 +667,13 @@ export function InventoryPage() {
         initialValues={shoppingDraft}
         onClose={() => setShoppingDraft(null)}
         onSubmit={handleAddToShoppingList}
+      />
+
+      <StockAuditModal
+        open={Boolean(auditingItem)}
+        item={auditingItem}
+        onClose={() => setAuditingItem(null)}
+        onSubmit={handleAuditSubmit}
       />
     </div>
   );
