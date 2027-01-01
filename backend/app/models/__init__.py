@@ -1,3 +1,11 @@
+from app.models.assistant import (
+    ALLOWED_ACTION_STATUSES,
+    ALLOWED_ACTION_TYPES,
+    ALLOWED_ASSISTANT_ROLES,
+    AssistantActionProposal,
+    AssistantConversation,
+    AssistantMessage,
+)
 from app.models.auth_session import RefreshTokenSession
 from app.models.consumption_intelligence import ConsumptionPrediction, ConsumptionSuggestion
 from app.models.consumption_record import ConsumptionRecord
@@ -39,6 +47,9 @@ from app.models.stock_audit import StockAudit
 from app.models.user import User
 
 __all__ = [
+    "ALLOWED_ACTION_STATUSES",
+    "ALLOWED_ACTION_TYPES",
+    "ALLOWED_ASSISTANT_ROLES",
     "ALLOWED_AUDIT_REASONS",
     "ALLOWED_CATEGORIES",
     "ALLOWED_CONSUMPTION_SOURCES",
@@ -52,6 +63,9 @@ __all__ = [
     "ALLOWED_ROLES",
     "ALLOWED_SUGGESTION_STATUSES",
     "ALLOWED_UNITS",
+    "AssistantActionProposal",
+    "AssistantConversation",
+    "AssistantMessage",
     "ConsumptionPrediction",
     "ConsumptionRecord",
     "ConsumptionSource",

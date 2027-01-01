@@ -81,6 +81,20 @@ class Settings(BaseSettings):
     rate_limit_process_per_minute: int = 10
     rate_limit_notifications_generate_per_minute: int = 6
     rate_limit_invitations_per_minute: int = 20
+    rate_limit_assistant_per_minute: int = 20
+
+    # AI Assistant settings (provider-independent; no hardcoded API keys)
+    ai_assistant_provider: str = "auto"  # auto | openai_compatible | local | disabled
+    ai_assistant_base_url: str = ""
+    ai_assistant_api_key: str = ""
+    ai_assistant_model: str = "gpt-4o-mini"
+    ai_assistant_timeout_seconds: int = 30
+    ai_assistant_max_steps: int = 4
+    ai_assistant_max_tool_calls: int = 6
+    ai_assistant_max_message_chars: int = 2000
+    ai_assistant_max_history_messages: int = 16
+    ai_assistant_max_history_chars: int = 12000
+    ai_assistant_action_expire_minutes: int = 30
 
     # Document scanner & OCR safety limits
     document_storage_dir: str = "uploads"
@@ -134,6 +148,11 @@ class Settings(BaseSettings):
     def normalized_rate_limit_backend(self) -> str:
         val = self.rate_limit_backend.strip().lower()
         return val if val in ("auto", "redis", "memory") else "auto"
+
+    @property
+    def normalized_ai_assistant_provider(self) -> str:
+        val = self.ai_assistant_provider.strip().lower()
+        return val if val in ("auto", "openai_compatible", "local", "disabled") else "auto"
 
 
 def validate_secret_key(secret_key: str, app_env: str = "development") -> str:
